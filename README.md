@@ -11,6 +11,8 @@ into clean analytical marts, semantic metrics, and dashboard-ready outputs.
 [First run walkthrough](WALKTHROUGH.md) · [Run locally](frontend/README.md) · [Reproduce the sample pipeline](REPRODUCIBILITY.md) ·
 [Architecture](ARCHITECTURE.md)
 
+Article: [Audit trails for small pandas pipelines: quality scores, column lineage and metric names](https://dev.to/matteocavo/audit-trails-for-small-pandas-pipelines-quality-scores-column-lineage-and-metric-names-2cg6) (DEV, November 2026).
+
 The public demo uses bundled illustrative data and browser CSV analysis. Running
 the Python pipeline, persistent projects and Parquet/SQL exports requires Local
 Operations on your own machine; the public demo does not run a remote backend.
