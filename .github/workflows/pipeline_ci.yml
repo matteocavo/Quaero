@@ -6,6 +6,9 @@ on:
       - main
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   validate:
     runs-on: ubuntu-latest
@@ -35,3 +38,30 @@ jobs:
 
       - name: Validate pipeline modules
         run: python -m compileall app api db console pipelines kpi_engine tests
+
+  # Quaero is Windows-first: the provenance write lease uses msvcrt.locking on Windows and
+  # fcntl.flock elsewhere, and Windows has its own file-sharing and path rules. This job runs
+  # the same pytest suite on windows-latest so those code paths are exercised in CI.
+  test-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4.2.2
+
+      - name: Set up Python
+        uses: actions/setup-python@v5.4.0
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+
+      # Run on its own first so the log shows each lease test executing on Windows (none skipped).
+      - name: Run provenance lease tests
+        run: pytest tests/test_provenance_lease.py -v -rs
+
+      - name: Run tests
+        run: pytest tests -rs
