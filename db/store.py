@@ -31,6 +31,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+# MIGRATION_BACKUP_FAILED and MigrationBackupError are re-exported for callers of init_db().
+from db.migration_backup import (
+    MIGRATION_BACKUP_FAILED,  # noqa: F401
+    BackupRecord,
+    MigrationBackupError,  # noqa: F401
+    create_verified_backup,
+    schema_version_of,
+)
+
 # ---------------------------------------------------------------------------
 # Schema version — bump when DDL changes (additive changes only)
 # ---------------------------------------------------------------------------
@@ -271,29 +280,58 @@ def compute_snapshot_sha256(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def init_db(db_path: Path | None = None) -> None:
+def _has_user_tables(conn: sqlite3.Connection) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'"
+        ).fetchone()
+        is not None
+    )
+
+
+def init_db(db_path: Path | None = None) -> BackupRecord | None:
     """Create or upgrade the schema (v1 -> v2 -> v3) and stamp the version.
 
-    Idempotent and additive. A fresh database gets the full schema; a v1 database
-    gets only the v2 additions inside one IMMEDIATE transaction (rolled back whole
-    on failure). A database newer than this code is refused, never downgraded.
+    Idempotent and additive. A database newer than this code is refused, never downgraded.
+
+    Order of operations (issue #30), all on one connection holding ``BEGIN IMMEDIATE``:
+
+    1. take the write lock first, so no other connection or process can commit (or migrate) meanwhile;
+    2. read the stored version; nothing has been written yet;
+    3. if an existing database needs an upgrade, create and verify an online backup
+       (:func:`db.migration_backup.create_verified_backup`) through a separate read-only connection, which
+       therefore copies exactly the committed state about to be migrated;
+    4. only then run the DDL and migrations and COMMIT. Any failure rolls back the whole transaction:
+       the database stays at its version and its main file is not written.
+
+    A fresh or empty database gets no backup (there is nothing to protect), and neither does a current one.
+    WAL mode is switched on only after the commit, so a failed upgrade does not even change the journal mode.
+    Returns the backup taken, or ``None``. Raises :class:`MigrationBackupError` (code
+    ``MIGRATION_BACKUP_FAILED``) if the backup cannot be created or verified.
     """
     path = db_path or _get_db_path()
-    conn = _connect(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), check_same_thread=False)
     conn.isolation_level = None  # explicit transaction control
+    backup: BackupRecord | None = None
     try:
+        conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("BEGIN IMMEDIATE")
         try:
-            for statement in _DDL.split(";"):
-                stmt = statement.strip()
-                if stmt and not stmt.upper().startswith("PRAGMA"):
-                    conn.execute(stmt)
-            current = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] or 0
+            current = schema_version_of(conn)
             if current > _SCHEMA_VERSION:
                 raise SchemaTooNewError(
                     f"database schema v{current} is newer than this Quaero (v{_SCHEMA_VERSION}); "
                     "upgrade Quaero instead of opening it with an older version"
                 )
+            if current < _SCHEMA_VERSION and _has_user_tables(conn):
+                backup = create_verified_backup(
+                    path, from_version=current, to_version=_SCHEMA_VERSION
+                )
+            for statement in _DDL.split(";"):
+                stmt = statement.strip()
+                if stmt and not stmt.upper().startswith("PRAGMA"):
+                    conn.execute(stmt)
             if current < 2:
                 _apply_migration_v2(conn)
             if current < 3:
@@ -307,8 +345,10 @@ def init_db(db_path: Path | None = None) -> None:
         except BaseException:
             conn.execute("ROLLBACK")
             raise
+        conn.execute("PRAGMA journal_mode=WAL")  # after the commit: never part of a failed upgrade
     finally:
         conn.close()
+    return backup
 
 
 @contextmanager
