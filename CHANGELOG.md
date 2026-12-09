@@ -22,6 +22,12 @@ documented in their [GitHub Release notes](https://github.com/matteocavo/Quaero/
   anything recorded after the upgrade is not in that backup.
 
 ### Fixed
+- **Human Review sync works without `review_rules.json`** (#35): when the file is absent, `POST /review/sync`
+  applies built-in rules identical to the shipped file (R1 and R3 on, R2 and R4 off) instead of failing with
+  500. The sync response adds `rules_source` (`"file"` or `"default"`) next to `active_rules`, so the
+  effective rules are always visible. A file that exists but is malformed or unreadable, or names an unknown
+  rule, now returns 422 with the stable code `rules_config_invalid` (previously 500), and the error body never
+  contains a filesystem path.
 - **Accepting a corrected Human Review item keeps the corrected value** (#34): every new decision event is
   written with `review_events.semantics_version = 2`. When a CORRECTED item is ACCEPTED under semantics 2,
   the correction stays in the effective value; CORRECTED then REJECTED still shows the original. Items

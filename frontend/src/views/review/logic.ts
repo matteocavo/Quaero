@@ -51,7 +51,7 @@ const ERROR_EXPLANATIONS: Record<string, string> = {
   run_active: 'A run or write is in progress for this project. Wait for it to finish, then try again.',
   run_mismatch: 'The artifact on disk belongs to a different run than the one being synchronised.',
   no_completed_run: 'This project has no completed run yet. Run the pipeline first.',
-  rules_config_invalid: 'The review rules file (review_rules.json) is missing or malformed. Fix it and try again.',
+  rules_config_invalid: 'The review rules file (review_rules.json) is malformed. Fix it, or remove it to use the built-in rules, then try again.',
   invalid_project: 'The project name is not valid.',
   stale_status: 'Someone else already changed this item. Its current state has been reloaded; review it and decide again.',
   invalid_transition: 'That decision is not allowed from the item’s current status.',

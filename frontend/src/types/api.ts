@@ -466,6 +466,8 @@ export interface ReviewSyncResponse {
   created: number;
   existing: number;
   active_rules: string[];
+  /** 'default' when review_rules.json is absent and the built-in rules apply. */
+  rules_source?: 'file' | 'default';
 }
 
 export interface ReviewListParams {

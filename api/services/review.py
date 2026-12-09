@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 from pathlib import Path
@@ -36,24 +37,57 @@ class ReviewError(Exception):
 
 
 class RulesConfigError(ValueError):
-    """review_rules.json is missing or malformed."""
+    """review_rules.json exists but cannot be read or is malformed."""
+
+
+# Built-in rules used when review_rules.json is absent (#35). Same values as the shipped file:
+# R1 and R3 on, R2 off, R4 off with no owner-defined threshold.
+DEFAULT_RULES: dict[str, dict[str, Any]] = {
+    "R1": {"enabled": True, "description": "v2 anomaly with impact=high"},
+    "R2": {"enabled": False, "description": "v2 anomaly with impact=medium"},
+    "R3": {"enabled": True, "description": "DQ column with outlier_flag=true"},
+    "R4": {
+        "enabled": False,
+        "description": "DQ column with completeness or dq_score below an owner-defined threshold",
+        "completeness_below": None,
+        "dq_score_below": None,
+    },
+}
+RULES_SOURCE_FILE = "file"
+RULES_SOURCE_DEFAULT = "default"
 
 
 # --------------------------------------------------------------------------- rules
-def load_rules(project_root: Path) -> dict[str, dict[str, Any]]:
+def load_rules_with_source(project_root: Path) -> tuple[dict[str, dict[str, Any]], str]:
+    """Effective rules and where they came from.
+
+    A missing file yields DEFAULT_RULES. A file that exists but cannot be read or validated raises
+    RulesConfigError; its message never contains a filesystem path.
+    """
     path = project_root / RULES_FILE
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError as exc:
-        raise RulesConfigError(f"{RULES_FILE} not found at the repository root.") from exc
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        LOGGER.info("%s not found; using built-in default review rules.", RULES_FILE)
+        return copy.deepcopy(DEFAULT_RULES), RULES_SOURCE_DEFAULT
     except (OSError, ValueError) as exc:
+        # OSError text can include the absolute path: log it, keep the client message generic.
+        LOGGER.warning("%s could not be read: %s", RULES_FILE, exc)
+        raise RulesConfigError(f"{RULES_FILE} could not be read.") from exc
+    try:
+        raw = json.loads(text)
+    except ValueError as exc:
         raise RulesConfigError(f"{RULES_FILE} is not valid JSON: {exc}") from exc
     rules = raw.get("rules") if isinstance(raw, dict) else None
     if not isinstance(rules, dict):
         raise RulesConfigError(f"{RULES_FILE}: 'rules' object is required.")
     unknown = set(rules) - set(_KNOWN_RULES)
     if unknown:
-        raise RulesConfigError(f"{RULES_FILE}: unknown rule(s) {sorted(unknown)}.")
+        # Keys are user-controlled text: keep them out of the client message, log them only.
+        LOGGER.warning("%s: unknown rule id(s) %r", RULES_FILE, sorted(unknown))
+        raise RulesConfigError(
+            f"{RULES_FILE}: unknown rule id(s); only {', '.join(_KNOWN_RULES)} are allowed."
+        )
     for rid in _KNOWN_RULES:
         cfg = rules.get(rid)
         if not isinstance(cfg, dict) or not isinstance(cfg.get("enabled"), bool):
@@ -62,7 +96,11 @@ def load_rules(project_root: Path) -> dict[str, dict[str, Any]]:
         v = rules["R4"].get(key)
         if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float))):
             raise RulesConfigError(f"{RULES_FILE}: R4.{key} must be a number or null.")
-    return rules
+    return rules, RULES_SOURCE_FILE
+
+
+def load_rules(project_root: Path) -> dict[str, dict[str, Any]]:
+    return load_rules_with_source(project_root)[0]
 
 
 def _r4_thresholds(cfg: dict[str, Any]) -> dict[str, float]:
@@ -139,12 +177,12 @@ def sync_project(project_root: Path, project: str) -> dict[str, Any]:
     except (ValueError, PermissionError) as exc:
         raise ReviewError(422, "invalid_project", "Invalid project name.") from exc
     try:
-        rules = load_rules(project_root)
+        rules, source = load_rules_with_source(project_root)
     except RulesConfigError as exc:
-        raise ReviewError(500, "rules_config_invalid", str(exc)) from exc
+        raise ReviewError(422, "rules_config_invalid", str(exc)) from exc
     try:
         with prov.project_write_lease(project_dir):
-            return _sync_locked(project_dir, project, rules)
+            return {**_sync_locked(project_dir, project, rules), "rules_source": source}
     except prov.ProjectBusyError as exc:
         raise ReviewError(409, prov.RUN_ACTIVE, _OUTCOME_MESSAGES[prov.RUN_ACTIVE]) from exc
 

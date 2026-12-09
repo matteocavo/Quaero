@@ -555,6 +555,8 @@ class ReviewSyncResponse(BaseModel):
     created: int
     existing: int
     active_rules: list[str]
+    # "file": review_rules.json was read; "default": the file is absent, built-in rules apply (#35).
+    rules_source: Literal["file", "default"] = "file"
 
 
 class ReviewItem(BaseModel):

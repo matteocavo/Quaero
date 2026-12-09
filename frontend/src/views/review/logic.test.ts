@@ -77,6 +77,11 @@ describe('describeError', () => {
     expect(describeError(new ApiError('x', 500, false, false, false, 'rules_config_invalid')).uncertain).toBe(true);
     expect(describeError(new TypeError('failed')).uncertain).toBe(true);
   });
+  it('treats a malformed rules file (422) as a definite rejection', () => {
+    const d = describeError(new ApiError('x', 422, false, false, false, 'rules_config_invalid'));
+    expect(d.uncertain).toBe(false);
+    expect(d.explanation).toMatch(/malformed/);
+  });
   it('describes 422 generically', () => {
     expect(describeError(new ApiError('x', 422)).explanation).toMatch(/invalid/);
   });
