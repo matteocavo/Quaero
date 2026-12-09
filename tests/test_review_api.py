@@ -275,8 +275,25 @@ def test_unknown_rule_returns_422(root, client):
     r = _sync(client)
     assert r.status_code == 422
     assert r.json()["detail"]["code"] == "rules_config_invalid"
-    assert "R9" in r.json()["detail"]["message"]
+    assert "R9" not in r.json()["detail"]["message"]
+    assert "unknown rule" in r.json()["detail"]["message"]
     assert str(root) not in r.text
+
+
+@pytest.mark.parametrize(
+    "key", ["C:\\Users\\someone\\secret\\rules.json", "/home/someone/secret/rules.json"]
+)
+def test_unknown_rule_key_with_path_not_echoed(root, client, key):
+    cfg = json.loads((root / "review_rules.json").read_text())
+    cfg["rules"][key] = {"enabled": True}
+    (root / "review_rules.json").write_text(json.dumps(cfg))
+    _make_run(root, "run-1")
+    r = _sync(client)
+    assert r.status_code == 422
+    assert r.json()["detail"]["code"] == "rules_config_invalid"
+    assert "someone" not in r.text and "secret" not in r.text
+    assert key not in r.text and json.dumps(key)[1:-1] not in r.text
+    assert _items(client) == []
 
 
 def test_unreadable_rules_file_returns_422_without_path(root, client):

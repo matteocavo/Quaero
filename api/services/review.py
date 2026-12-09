@@ -83,7 +83,11 @@ def load_rules_with_source(project_root: Path) -> tuple[dict[str, dict[str, Any]
         raise RulesConfigError(f"{RULES_FILE}: 'rules' object is required.")
     unknown = set(rules) - set(_KNOWN_RULES)
     if unknown:
-        raise RulesConfigError(f"{RULES_FILE}: unknown rule(s) {sorted(unknown)}.")
+        # Keys are user-controlled text: keep them out of the client message, log them only.
+        LOGGER.warning("%s: unknown rule id(s) %r", RULES_FILE, sorted(unknown))
+        raise RulesConfigError(
+            f"{RULES_FILE}: unknown rule id(s); only {', '.join(_KNOWN_RULES)} are allowed."
+        )
     for rid in _KNOWN_RULES:
         cfg = rules.get(rid)
         if not isinstance(cfg, dict) or not isinstance(cfg.get("enabled"), bool):
