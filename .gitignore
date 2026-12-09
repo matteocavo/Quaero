@@ -40,5 +40,9 @@ projects/*/metadata/dashboard_suggestions_*.json
 quaero.db
 quaero.db-shm
 quaero.db-wal
+# Pre-migration database backups and their temporary files (may contain personal data)
+backups/
+*.db.partial
+*.json.partial
 runs/
 uploads/

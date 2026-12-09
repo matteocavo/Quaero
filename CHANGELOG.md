@@ -7,6 +7,16 @@ documented in their [GitHub Release notes](https://github.com/matteocavo/Quaero/
 
 ## [Unreleased]
 
+### Fixed
+- **Verified backup before schema migrations** (#30): when an existing database needs a schema upgrade,
+  `init_db()` first takes the write lock, then makes an online SQLite backup through a separate read-only
+  connection and verifies it (integrity check, foreign-key check, per-table row counts, schema version,
+  unchanged source) before publishing it in `backups/` with a SHA-256 manifest. Only then does the migration
+  run. Any failure aborts the migration with `MIGRATION_BACKUP_FAILED` and leaves the database unchanged.
+  No backup is taken for new or current databases, and backups are never deleted automatically. Manual
+  restore procedure in [DATABASE_BACKUP_AND_RESTORE.md](DATABASE_BACKUP_AND_RESTORE.md). Until #36, the API
+  can still start after this error; reporting it through `/health` is tracked there.
+
 ## [0.9.0] - 2026-11-27 - Human Review
 
 Human Review for Local Operations. Anomaly and data-quality findings that need a person's judgement can be
