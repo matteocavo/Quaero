@@ -431,7 +431,12 @@ export interface ReviewCorrection {
 export interface ReviewItemDetail extends ReviewItem {
   original: Record<string, unknown>;
   effective: Record<string, unknown>;
+  /** Latest correction relevant to the current status, applied or not. */
   correction: ReviewCorrection | null;
+  /** True when `correction` is reflected in `effective`. */
+  correction_applied: boolean;
+  /** Set for items decided under older semantics (v0.9.0 CORRECTED -> ACCEPTED). */
+  semantics_note: string | null;
   artifact_sha256: string;
 }
 
@@ -444,6 +449,8 @@ export interface ReviewEvent {
   reviewer_source: string;
   reason?: string | null;
   at: string;
+  /** Decision semantics of the event; null = v0.9.0 semantics. */
+  semantics_version?: number | null;
 }
 
 export interface ReviewItemList {

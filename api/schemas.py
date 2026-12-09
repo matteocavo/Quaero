@@ -582,7 +582,11 @@ class ReviewCorrection(BaseModel):
 class ReviewItemDetail(ReviewItem):
     original: dict[str, Any]
     effective: dict[str, Any]
+    # the latest correction when one is relevant to the current status; applied or not
     correction: ReviewCorrection | None = None
+    correction_applied: bool = False  # True if `correction` is reflected in `effective`
+    # set when the item was decided under older semantics (e.g. v0.9.0 CORRECTED -> ACCEPTED)
+    semantics_note: str | None = None
     artifact_sha256: str
 
 
@@ -646,6 +650,8 @@ class ReviewEvent(BaseModel):
     reviewer_source: Literal["declared"]
     reason: str | None = None
     at: str
+    # decision semantics the event was written under; None = v0.9.0 semantics (#34)
+    semantics_version: int | None = None
 
 
 class ReviewDecisionResponse(BaseModel):

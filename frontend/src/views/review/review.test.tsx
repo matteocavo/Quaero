@@ -24,6 +24,7 @@ interface Store {
   calls: Array<{ url: string; method: string; body?: any }>;
   syncResponse?: () => Response;
   decisionResponse?: (body: any) => Response;
+  detail?: Record<number, Record<string, unknown>>;
 }
 
 function makeStore(): Store {
@@ -69,7 +70,16 @@ function install(store: Store) {
     if (det) {
       const it = store.items.find((i) => i.id === Number(det[1]));
       if (!it) return res({ detail: { code: 'not_found', message: 'nf' } }, 404);
-      return res({ ...it, original: { impact: 'high' }, effective: { impact: 'high' }, correction: null, artifact_sha256: 'abc' });
+      return res({
+        ...it,
+        original: { impact: 'high' },
+        effective: { impact: 'high' },
+        correction: null,
+        correction_applied: false,
+        semantics_note: null,
+        artifact_sha256: 'abc',
+        ...(store.detail?.[it.id] ?? {}),
+      });
     }
     if (url.startsWith('/api/review/items')) {
       const q = new URL(url, 'http://x').searchParams;
@@ -198,6 +208,44 @@ describe('Human Review UI', () => {
     expect(prov.textContent).toMatch(/NOT verified/);
     expect(prov.getAttribute('role')).toBe('alert');
     expect(within(d).getByTestId('integrity-Snapshot').getAttribute('role')).toBe('status');
+  });
+
+  it('shows the corrected value as applied after a v2 acceptance', async () => {
+    const s = makeStore();
+    s.detail = {
+      2: {
+        effective: { impact: 'low' },
+        correction: { field: 'impact', from_value: 'high', to_value: 'low', justification: 'ok' },
+        correction_applied: true,
+      },
+    };
+    install(s);
+    render(<App />);
+    await openReview();
+    const d = await openItem(1); // ACCEPTED
+    expect(within(d).getByTestId('correction-summary').textContent).toMatch(/Correction applied: impact/);
+    expect(within(d).queryByTestId('semantics-note')).toBeNull();
+  });
+
+  it('labels an acceptance decided under v0.9.0 rules and keeps the correction visible', async () => {
+    const s = makeStore();
+    const note = 'Decided under v0.9.0 rules: correction not applied to the effective value';
+    s.detail = {
+      2: {
+        correction: { field: 'impact', from_value: 'high', to_value: 'low', justification: 'ok' },
+        correction_applied: false,
+        semantics_note: note,
+      },
+    };
+    install(s);
+    render(<App />);
+    await openReview();
+    const d = await openItem(1); // ACCEPTED
+    expect(within(d).getByTestId('semantics-note').textContent).toBe(note);
+    const rec = within(d).getByTestId('correction-recorded');
+    expect(rec.textContent).toMatch(/not applied/);
+    expect(rec.textContent).toMatch(/impact/);
+    expect(within(d).queryByTestId('correction-summary')).toBeNull();
   });
 
   it('blocks forbidden transitions and shows the identity note and read-only history', async () => {

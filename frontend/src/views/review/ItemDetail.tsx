@@ -188,10 +188,20 @@ export function ItemDetail({ itemId, onChanged }: Props) {
             <Json value={item.effective} label="Effective" />
           </div>
         </div>
-        {item.correction ? (
+        {item.semantics_note && (
+          <p className="mt-2 text-xs font-semibold text-amber-700 dark:text-amber-300" data-testid="semantics-note">
+            {item.semantics_note}
+          </p>
+        )}
+        {item.correction && item.correction_applied ? (
           <p className="mt-2 text-xs" data-testid="correction-summary">
             Correction applied: <strong>{item.correction.field}</strong> {show(item.correction.from_value)} →{' '}
             {show(item.correction.to_value)}
+          </p>
+        ) : item.correction ? (
+          <p className="mt-2 text-xs text-slate-500" data-testid="correction-recorded">
+            Correction recorded, not applied: <strong>{item.correction.field}</strong>{' '}
+            {show(item.correction.from_value)} → {show(item.correction.to_value)}
           </p>
         ) : (
           <p className="mt-2 text-xs text-slate-500">No correction applies to the effective view.</p>
