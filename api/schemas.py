@@ -27,6 +27,10 @@ class RunStatus(str, Enum):
 class HealthResponse(BaseModel):
     status: str = "ok"
     version: str = "1.0.0"
+    stale_suspected_runs: int = Field(
+        default=0,
+        description="Active runs whose liveness startup reconciliation could not prove (#33).",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -134,6 +138,30 @@ class RunStatusResponse(BaseModel):
     result_keys: list[str] = Field(
         default_factory=list,
         description="Top-level keys returned by the pipeline on success.",
+    )
+    error_code: str | None = Field(
+        default=None,
+        description="Machine-readable failure code, e.g. 'interrupted' (the owning API process exited).",
+    )
+    stale_suspected: bool = Field(
+        default=False,
+        description=(
+            "True when startup reconciliation could not prove whether this active run is still alive. "
+            "The run is not changed automatically; the user can confirm it as interrupted."
+        ),
+    )
+
+
+class ConfirmInterruptedRequest(BaseModel):
+    confirm: bool = Field(
+        description="Must be true: the user confirms that the run is no longer executing.",
+    )
+    remote_host_acknowledged: str | None = Field(
+        default=None,
+        description=(
+            "Only for a run started on another host: that host's name, repeated exactly, to state that its "
+            "process is no longer running. Without it such a run is refused (409 owner_on_other_host)."
+        ),
     )
 
 

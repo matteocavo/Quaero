@@ -22,6 +22,25 @@ documented in their [GitHub Release notes](https://github.com/matteocavo/Quaero/
   anything recorded after the upgrade is not in that backup.
 
 ### Fixed
+- **Interrupted runs no longer block a project** (#33): every new run records its owner (API instance UUID,
+  process id and process start time) in the v4 columns and in `runs/<id>.json`; the run file also records the
+  host name and, on Linux, the boot ID and the process start ticks (`owner_host`, `owner_boot_id`,
+  `owner_start_ticks`, no SQLite column). Liveness is decided only on identities that clock changes cannot move:
+  the kernel creation time on Windows, boot ID + start ticks on Linux; a PID with no process is dead everywhere,
+  anything else is unknown. At API startup, before any request is served, a `QUEUED`/`RUNNING` run becomes
+  `FAILED` with `error_code = "interrupted"` only when all of these are proven: it does not belong to the current
+  instance and was created on this machine, its owner process is not alive (a reused PID counts as dead), and
+  the project write lease is free (it is held while both stores are written). When anything cannot be proven
+  (runs created before v4 without owner metadata, a process whose identity cannot be read, another host, the run
+  file and SQLite with different statuses, including `QUEUED` vs `RUNNING`, SQLite unreadable),
+  the run is not changed: `GET /projects/{p}/runs/{id}` reports `stale_suspected: true`, `/health` reports the
+  count in `stale_suspected_runs`, and `POST /projects/{p}/runs/{id}/confirm-interrupted` with
+  `{"confirm": true}` closes it after explicit user confirmation, still refusing (409) a live owner or a held
+  lease. A run started on another host (synced project folder) is refused with 409 `owner_on_other_host`: start
+  Quaero on that host, or repeat its name in `remote_host_acknowledged` to state that its process is no longer
+  running. A reconciliation interrupted between the run-file write and the SQLite write is completed at the next
+  start, after the same proofs. Every reconciled run is logged. `COMPLETED` runs and artifacts are never
+  touched. The `/health` status code and degraded states remain #36; no UI control is added yet.
 - **Verified backup before schema migrations** (#30): when an existing database needs a schema upgrade,
   `init_db()` first takes the write lock, then makes an online SQLite backup through a separate read-only
   connection and verifies it (integrity check, foreign-key check, per-table row counts, schema version,
