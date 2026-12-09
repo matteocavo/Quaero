@@ -156,6 +156,13 @@ class ConfirmInterruptedRequest(BaseModel):
     confirm: bool = Field(
         description="Must be true: the user confirms that the run is no longer executing.",
     )
+    remote_host_acknowledged: str | None = Field(
+        default=None,
+        description=(
+            "Only for a run started on another host: that host's name, repeated exactly, to state that its "
+            "process is no longer running. Without it such a run is refused (409 owner_on_other_host)."
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------

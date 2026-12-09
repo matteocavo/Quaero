@@ -709,3 +709,64 @@ def test_partial_reconciliation_completed_for_queued_or_running_sqlite(
     assert (v.action, v.reason) == ("interrupted", reconcile.REASON_PARTIAL_COMPLETED)
     assert store.get_run(run_id)["status"] == "FAILED"
     assert _run_file_bytes(root, run_id) == before_file  # the run file was already final
+
+
+# --------------------------------------------- manual confirmation of a run started on another host
+def _confirm(c, run_id: str, **body):
+    return c.post(
+        f"/projects/{PROJECT}/runs/{run_id}/confirm-interrupted", json={"confirm": True, **body}
+    )
+
+
+def test_confirmation_of_a_run_from_another_host_needs_the_host_name(
+    root: Path, client, dead_owner: dict
+) -> None:
+    """OneDrive-synced folder: a dead local PID and a free local lease prove nothing about the other PC."""
+    run_id = _seed(root, dict(dead_owner, owner_host="another-pc"))
+    before_file, before_row = _run_file_bytes(root, run_id), store.get_run(run_id)
+    with client() as c:
+        assert c.get(f"/projects/{PROJECT}/runs/{run_id}").json()["stale_suspected"] is True
+        plain = _confirm(c, run_id)
+        assert plain.status_code == 409
+        assert plain.json()["detail"]["code"] == "owner_on_other_host"
+        assert "another-pc" in plain.json()["detail"]["message"]
+        wrong = _confirm(c, run_id, remote_host_acknowledged="some-other-pc")
+        assert wrong.status_code == 409
+        assert wrong.json()["detail"]["code"] == "owner_on_other_host"
+        assert _run_file_bytes(root, run_id) == before_file
+        assert store.get_run(run_id) == before_row
+
+        ok = _confirm(c, run_id, remote_host_acknowledged="another-pc")
+        assert ok.status_code == 200, ok.text
+        assert (ok.json()["status"], ok.json()["error_code"]) == ("FAILED", "interrupted")
+    assert store.get_run(run_id)["status"] == "FAILED"
+    assert _json(root, run_id)["reconciliation"]["reason"] == reconcile.REASON_CONFIRMED_REMOTE
+
+
+def test_remote_acknowledgement_never_overrides_local_proofs(
+    root: Path, client, live_process, dead_owner: dict, lease_holder
+) -> None:
+    alive_here = _seed(root, dict(_owner_of_process(live_process), owner_host="another-pc"))
+    busy = _seed(root, dict(dead_owner, owner_host="another-pc"))
+    with client() as c:
+        r = _confirm(c, alive_here, remote_host_acknowledged="another-pc")
+        assert (r.status_code, r.json()["detail"]["code"]) == (409, "owner_alive")
+        r = _confirm(c, busy, remote_host_acknowledged="another-pc")
+        assert (r.status_code, r.json()["detail"]["code"]) == (409, "run_active")
+    assert store.get_run(alive_here)["status"] == "RUNNING"
+    assert store.get_run(busy)["status"] == "RUNNING"
+
+
+def test_plain_confirmation_still_works_for_legacy_and_same_host_runs(
+    root: Path, client, dead_owner: dict, monkeypatch
+) -> None:
+    legacy = _seed(root, None)  # no owner, no host
+    same_host = _seed(root, dead_owner)  # this machine; liveness made unverifiable below
+    monkeypatch.setattr(pid_mod, "probe_process", lambda pid: pid_mod.ProcessProbe("unknown"))
+    with client() as c:
+        for run_id in (legacy, same_host):
+            assert c.get(f"/projects/{PROJECT}/runs/{run_id}").json()["stale_suspected"] is True
+            r = _confirm(c, run_id)
+            assert r.status_code == 200, r.text
+            assert r.json()["status"] == "FAILED"
+            assert _json(root, run_id)["reconciliation"]["reason"] == reconcile.REASON_CONFIRMED

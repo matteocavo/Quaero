@@ -141,6 +141,8 @@ async def confirm_run_interrupted(
 
     For runs that startup reconciliation could not prove dead (``stale_suspected``). Refused with 409 when
     the run belongs to this API instance, its owning process is proven alive, or the project lease is held.
+    A run started on another host is refused (409 ``owner_on_other_host``) unless ``remote_host_acknowledged``
+    repeats that host's name exactly.
     """
     if not payload.confirm:
         raise HTTPException(status_code=422, detail="Set 'confirm' to true to close the run.")
@@ -149,7 +151,12 @@ async def confirm_run_interrupted(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     try:
-        state = confirm_interrupted(project_root, project, run_id)
+        state = confirm_interrupted(
+            project_root,
+            project,
+            run_id,
+            remote_host_acknowledged=payload.remote_host_acknowledged,
+        )
     except ReconcileError as exc:
         raise HTTPException(
             status_code=exc.status_code, detail={"code": exc.code, "message": exc.message}

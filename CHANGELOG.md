@@ -36,7 +36,9 @@ documented in their [GitHub Release notes](https://github.com/matteocavo/Quaero/
   the run is not changed: `GET /projects/{p}/runs/{id}` reports `stale_suspected: true`, `/health` reports the
   count in `stale_suspected_runs`, and `POST /projects/{p}/runs/{id}/confirm-interrupted` with
   `{"confirm": true}` closes it after explicit user confirmation, still refusing (409) a live owner or a held
-  lease. A reconciliation interrupted between the run-file write and the SQLite write is completed at the next
+  lease. A run started on another host (synced project folder) is refused with 409 `owner_on_other_host`: start
+  Quaero on that host, or repeat its name in `remote_host_acknowledged` to state that its process is no longer
+  running. A reconciliation interrupted between the run-file write and the SQLite write is completed at the next
   start, after the same proofs. Every reconciled run is logged. `COMPLETED` runs and artifacts are never
   touched. The `/health` status code and degraded states remain #36; no UI control is added yet.
 - **Verified backup before schema migrations** (#30): when an existing database needs a schema upgrade,

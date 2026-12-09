@@ -65,6 +65,7 @@ REASON_STORES_INCONSISTENT = "stores_inconsistent"
 REASON_DB_UNAVAILABLE = "sqlite_unavailable"
 REASON_PARTIAL_COMPLETED = "partial_reconciliation_completed"
 REASON_OTHER_HOST = "owner_host_unverified"
+REASON_CONFIRMED_REMOTE = "confirmed_by_user_remote_host"
 
 
 @dataclass(frozen=True)
@@ -359,11 +360,25 @@ def reconcile_interrupted_runs(project_root: Path) -> list[RunVerdict]:
     return verdicts
 
 
-def confirm_interrupted(project_root: Path, project: str, run_id: str) -> dict[str, Any]:
+def confirm_interrupted(
+    project_root: Path,
+    project: str,
+    run_id: str,
+    remote_host_acknowledged: str | None = None,
+) -> dict[str, Any]:
     """Close an active run as FAILED/interrupted after the user confirmed it. Returns the new run state.
 
     Still refuses (``ReconcileError``) when the run belongs to this instance, its owner is proven alive, or the
     project lease is held: a confirmation never fails a run that is still alive.
+
+    **Run of another host.** When the run file records an ``owner_host`` other than this machine (a project
+    folder synced between PCs, e.g. OneDrive), nothing local proves the remote process stopped: this machine's
+    process table and its file lock know nothing about the other PC. The plain confirmation is then refused
+    (409 ``owner_on_other_host``, naming the host). The safe way is to start Quaero on that host, whose own
+    startup reconciliation proves the facts locally. If that host is gone for good, the run can still be closed
+    here by a distinct confirmation that repeats the owner's host name exactly (``remote_host_acknowledged``):
+    the user states that the process on that PC is no longer running. Runs without a recorded host (legacy runs
+    created before ownership existed) keep the plain confirmation.
     """
     state = runner.get_run(project_root, run_id)
     if state is None or state.get("project") != project:
@@ -385,13 +400,23 @@ def confirm_interrupted(project_root: Path, project: str, run_id: str) -> dict[s
         raise ReconcileError(
             409, "run_owned_by_this_instance", "This API instance is executing the run."
         )
+    reason = REASON_CONFIRMED
+    owner_host = state.get("owner_host")
+    if isinstance(owner_host, str) and owner_host != runner.current_owner()["owner_host"]:
+        if remote_host_acknowledged != owner_host:
+            raise ReconcileError(
+                409,
+                "owner_on_other_host",
+                f"The run was started on host '{owner_host}'. This machine cannot verify that it stopped: "
+                f"start Quaero on '{owner_host}', or, if that process is certainly no longer running, confirm "
+                f"again with remote_host_acknowledged='{owner_host}'.",
+            )
+        reason = REASON_CONFIRMED_REMOTE
     if owner and _liveness(owner, state) == "alive":
         raise ReconcileError(409, "owner_alive", "The process that owns the run is still running.")
     try:
         with _project_leases(project_root, project):
-            _mark_interrupted(
-                project_root, run_id, project, owner, REASON_CONFIRMED, current_instance
-            )
+            _mark_interrupted(project_root, run_id, project, owner, reason, current_instance)
     except prov.ProjectBusyError as exc:
         raise ReconcileError(
             409, prov.RUN_ACTIVE, "A run or write is in progress for this project; retry later."
