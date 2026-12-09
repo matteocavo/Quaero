@@ -31,8 +31,22 @@ new or empty database, or for a database that is already current.
 6. Only then does the migration run, in the same transaction, and commit.
 
 Any failure (backup directory not writable, disk full, failed integrity or foreign-key check, row-count
-mismatch, source changed) raises `MigrationBackupError` with the stable code `MIGRATION_BACKUP_FAILED` and a
-`reason`. The transaction is rolled back before anything is written, so the database stays at its version
+mismatch, source changed, and any I/O error while hashing, writing the manifest or publishing) raises
+`MigrationBackupError` with the stable code `MIGRATION_BACKUP_FAILED` and a `reason`; the original
+exception is chained as `__cause__` for the logs.
+
+### Publication is two atomic renames, not one
+
+Backup and manifest are published with two separate `os.replace()` calls, backup first. Each rename is atomic
+on its own (on the same filesystem a reader sees either no file or the complete file); the pair is not. If
+the manifest rename fails after the backup rename succeeded (`reason = manifest_publish_failed`), the
+migration is aborted, the verified backup is kept, and its manifest stays beside it as `*.json.partial`, so
+its SHA-256 can still be checked by hand.
+
+A backup counts as valid only if `quaero-v*.db` has its `quaero-v*.json` manifest and the manifest's
+`backup_file`, `size_bytes` and `sha256` match (`db.migration_backup.list_verified_backups()`). `*.partial`
+files, for example left by an interrupted process, are never listed, reused or overwritten: a new backup
+whose name collides with any existing file aborts with `backup_name_collision`. The transaction is rolled back before anything is written, so the database stays at its version
 and its file is unchanged. Temporary `.partial` files are removed. Backups that were already verified are
 never deleted; there is no automatic retention in v0.9.1 (see issue #50).
 

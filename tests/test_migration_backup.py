@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -178,6 +179,7 @@ def test_upgrade_creates_exactly_one_verified_backup_then_migrates(tmp_path, req
     assert "/" not in manifest["backup_file"] and "\\" not in manifest["backup_file"]
     # the backup is the pre-migration state, row for row
     assert _version(record.path) == version
+    assert mb.list_verified_backups(record.path.parent) == [record.path]
     assert _all_rows(record.path) == rows_before
     # the database migrated, without touching existing rows or Human Review evidence
     assert _version(db) == store._SCHEMA_VERSION
@@ -225,12 +227,44 @@ def _row_count_mismatch(db: Path, monkeypatch) -> None:
     monkeypatch.setattr(mb, "_backup_row_counts", counts)
 
 
+def _hash_fails(db: Path, monkeypatch) -> None:
+    def broken(path):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(mb, "_sha256_file", broken)
+
+
+def _manifest_write_fails(db: Path, monkeypatch) -> None:
+    def broken(path, doc):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(mb, "_write_manifest", broken)
+
+
+def _backup_publish_fails(db: Path, monkeypatch) -> None:
+    def broken(src, dst):
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(mb, "_publish", broken)
+
+
 FAILURES = {
     "backup_dir_unwritable": _make_backup_dir_a_file,
     "backup_copy_failed": _disk_full,
     "integrity_check_failed": _integrity_fails,
     "foreign_key_check_failed": _fk_fails,
     "row_count_mismatch": _row_count_mismatch,
+    "backup_hash_failed": _hash_fails,
+    "manifest_write_failed": _manifest_write_fails,
+    "backup_publish_failed": _backup_publish_fails,
+}
+# I/O failures: the original OSError must be chained as __cause__.
+IO_FAILURES = {
+    "backup_dir_unwritable",
+    "backup_copy_failed",
+    "backup_hash_failed",
+    "manifest_write_failed",
+    "backup_publish_failed",
 }
 
 
@@ -249,6 +283,8 @@ def test_failed_backup_aborts_migration_and_leaves_database_byte_identical(
 
     assert info.value.code == store.MIGRATION_BACKUP_FAILED == "MIGRATION_BACKUP_FAILED"
     assert info.value.reason == reason
+    if reason in IO_FAILURES:
+        assert isinstance(info.value.__cause__, (OSError, sqlite3.Error))
     # no paths in the message: it is meant for /health later (issue #36)
     assert str(db.parent) not in str(info.value)
     assert _sha(db) == sha_before
@@ -296,6 +332,101 @@ def test_published_backups_are_never_deleted(tmp_path, monkeypatch):
         store.init_db(db)
     assert _backup_files(db) == sorted([first.path.name, first.manifest_path.name])
     assert _sha(first.path) == first.sha256
+
+
+@pytest.mark.parametrize("version", [1, 2, 3])
+def test_manifest_publish_failure_keeps_the_published_backup_and_aborts(
+    tmp_path, request, monkeypatch, version
+):
+    """The two renames are not atomic as a pair: a failure between them must not lose the backup."""
+    db = _source(tmp_path, version, request)
+    sha_before = _sha(db)
+    calls: list[str] = []
+    original = mb._publish
+
+    def second_rename_fails(src, dst):
+        calls.append(Path(dst).name)
+        if len(calls) == 2:
+            raise OSError(5, "Input/output error")
+        original(src, dst)
+
+    monkeypatch.setattr(mb, "_publish", second_rename_fails)
+    with pytest.raises(store.MigrationBackupError) as info:
+        store.init_db(db)
+
+    assert info.value.code == store.MIGRATION_BACKUP_FAILED
+    assert info.value.reason == "manifest_publish_failed"
+    assert isinstance(info.value.__cause__, OSError)
+    # migration not executed, database untouched
+    assert _sha(db) == sha_before and _version(db) == version
+    # the verified backup stays published; its manifest stays as .json.partial with the right hash
+    backup_dir = db.parent / mb.BACKUP_DIR_NAME
+    published = sorted(backup_dir.glob("quaero-v*.db"))
+    assert [p.name for p in published] == [calls[0]]
+    pending = published[0].with_suffix(".json.partial")
+    assert _backup_files(db) == sorted([published[0].name, pending.name])
+    assert json.loads(pending.read_text(encoding="utf-8"))["sha256"] == _sha(published[0])
+    # without its published manifest it is not listed as a valid backup
+    assert mb.list_verified_backups(backup_dir) == []
+
+    # the next start (rename works again) publishes a new verified backup and keeps the earlier file
+    monkeypatch.setattr(mb, "_publish", original)
+    record = store.init_db(db)
+    assert record is not None and record.path != published[0]
+    assert mb.list_verified_backups(backup_dir) == [record.path]
+    assert published[0].exists() and pending.exists()
+
+
+def test_stale_partial_files_are_never_taken_for_valid_backups(tmp_path):
+    """.partial files left by an interrupted process are ignored, never reused and never overwritten."""
+    db = tmp_path / "data" / "quaero.db"
+    db.parent.mkdir()
+    _make_v2(db)
+    backup_dir = db.parent / mb.BACKUP_DIR_NAME
+    backup_dir.mkdir()
+    stale_db = backup_dir / "quaero-v2-20200101T000000000000Z.db.partial"
+    stale_db.write_bytes(b"interrupted copy, not a database")
+    stale_manifest = backup_dir / "quaero-v2-20200101T000000000000Z.json.partial"
+    stale_manifest.write_text(
+        json.dumps(
+            {
+                "backup_file": "quaero-v2-20200101T000000000000Z.db",
+                "sha256": _sha(stale_db),
+                "size_bytes": stale_db.stat().st_size,
+            }
+        ),
+        encoding="utf-8",
+    )
+    stale = {p: p.read_bytes() for p in (stale_db, stale_manifest)}
+    assert mb.list_verified_backups(backup_dir) == []
+
+    record = store.init_db(db)
+
+    assert record is not None and record.path.suffix == ".db"
+    assert mb.list_verified_backups(backup_dir) == [record.path]
+    assert {p: p.read_bytes() for p in stale} == stale  # untouched
+    assert _version(db) == 3
+
+
+def test_partial_with_the_same_name_is_never_overwritten(tmp_path):
+    """A leftover .partial with the exact name of the new backup aborts instead of being reused."""
+    db = tmp_path / "data" / "quaero.db"
+    db.parent.mkdir()
+    _make_v2(db)
+    now = datetime(2026, 12, 9, 3, 0, 0, tzinfo=timezone.utc)
+    backup_dir = db.parent / mb.BACKUP_DIR_NAME
+    backup_dir.mkdir()
+    leftover = backup_dir / f"quaero-v2-{now.strftime('%Y%m%dT%H%M%S%fZ')}.db.partial"
+    leftover.write_bytes(b"leftover")
+    sha_before = _sha(db)
+
+    with pytest.raises(mb.MigrationBackupError) as info:
+        mb.create_verified_backup(db, from_version=2, to_version=3, now=now)
+
+    assert info.value.reason == "backup_name_collision"
+    assert leftover.read_bytes() == b"leftover"
+    assert _sha(db) == sha_before
+    assert mb.list_verified_backups(backup_dir) == []
 
 
 # --------------------------------------------------------------------------------------- concurrency

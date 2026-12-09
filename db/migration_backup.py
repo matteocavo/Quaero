@@ -14,9 +14,14 @@ state that is about to be migrated, and no other connection or process can commi
 the lock. ``PRAGMA data_version`` is checked before and after as a guard against a caller that breaks that
 contract.
 
-Any failure raises :class:`MigrationBackupError` with the stable code ``MIGRATION_BACKUP_FAILED``. Temporary
-``.partial`` files are removed; the source database is never written; a backup that was already verified and
-published is never deleted.
+Any failure, I/O errors included, raises :class:`MigrationBackupError` with the stable code
+``MIGRATION_BACKUP_FAILED``, with the original exception chained as ``__cause__``. Temporary ``.partial``
+files of the failed attempt are removed; the source database is never written; a backup that was already
+verified and published is never deleted.
+
+Publication uses two ``os.replace`` renames, backup first, then manifest. Each rename is atomic on its own;
+the pair is not. If the second rename fails, the published backup is kept, its manifest stays as
+``*.json.partial``, and :func:`list_verified_backups` does not list it until the manifest is published.
 """
 
 from __future__ import annotations
@@ -120,6 +125,45 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _write_manifest(path: Path, doc: dict) -> None:
+    path.write_text(json.dumps(doc, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def _publish(src: Path, dst: Path) -> None:
+    """Rename one temporary file to its final name.
+
+    ``os.replace`` makes this single rename atomic (same directory, same filesystem): a reader sees either
+    no file or the complete file. It does NOT make the backup + manifest pair atomic: the two renames are
+    separate steps, and a failure between them leaves a published backup without a published manifest.
+    """
+    os.replace(src, dst)
+
+
+def list_verified_backups(backup_dir: Path) -> list[Path]:
+    """Published backups whose manifest exists, names them and matches their SHA-256 and size.
+
+    Temporary ``*.partial`` files (for example left by an interrupted process) and a backup without its
+    manifest are never listed: only a ``.db`` with a matching ``.json`` counts as a valid backup.
+    """
+    backup_dir = Path(backup_dir)
+    if not backup_dir.is_dir():
+        return []
+    verified: list[Path] = []
+    for candidate in sorted(backup_dir.glob("quaero-v*.db")):
+        manifest = candidate.with_suffix(".json")
+        try:
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            if (
+                doc.get("backup_file") == candidate.name
+                and doc.get("size_bytes") == candidate.stat().st_size
+                and doc.get("sha256") == _sha256_file(candidate)
+            ):
+                verified.append(candidate)
+        except (OSError, ValueError):
+            continue
+    return verified
+
+
 def _remove_partial(path: Path) -> None:
     """Remove a temporary ``.partial`` file and its SQLite side files. Never touches anything else."""
     if not path.name.endswith(_PARTIAL_SUFFIX):  # defensive: only temporary files are ever deleted
@@ -154,14 +198,20 @@ def create_verified_backup(
             raise NotADirectoryError(backup_dir.name)
     except OSError as exc:
         raise MigrationBackupError("backup_dir_unwritable") from exc
-    if any(p.exists() for p in (final, manifest, partial, manifest_partial)):
+    try:
+        collision = any(p.exists() for p in (final, manifest, partial, manifest_partial))
+    except OSError as exc:
+        raise MigrationBackupError("backup_dir_unwritable") from exc
+    if collision:
+        # Never overwrite or reuse an existing file, temporary or not.
         raise MigrationBackupError("backup_name_collision")
 
+    backup_published = False
     try:
         # 1. Snapshot + source counts through a read-only connection, guarded by data_version.
         try:
             source = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, OSError) as exc:
             raise MigrationBackupError("source_unreadable") from exc
         try:
             before = _data_version(source)
@@ -173,7 +223,7 @@ def create_verified_backup(
                 target.close()
             source_counts = table_row_counts(source)
             after = _data_version(source)
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, OSError) as exc:
             raise MigrationBackupError("backup_copy_failed") from exc
         finally:
             source.close()
@@ -185,7 +235,7 @@ def create_verified_backup(
         # 2. Verify the copy on its own connection.
         try:
             check = sqlite3.connect(str(partial))
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, OSError) as exc:
             raise MigrationBackupError("backup_unreadable") from exc
         try:
             if _integrity_check(check) != ["ok"]:
@@ -194,7 +244,7 @@ def create_verified_backup(
                 raise MigrationBackupError("foreign_key_check_failed")
             backup_counts = _backup_row_counts(check)
             backup_version = schema_version_of(check)
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, OSError) as exc:
             raise MigrationBackupError("backup_verification_error") from exc
         finally:
             check.close()
@@ -202,12 +252,21 @@ def create_verified_backup(
             raise MigrationBackupError("row_count_mismatch")
         if backup_version != from_version:
             raise MigrationBackupError("backup_version_mismatch")
-        if any(partial.with_name(partial.name + s).exists() for s in ("-wal", "-journal")):
+        try:
+            side_files = any(
+                partial.with_name(partial.name + s).exists() for s in ("-wal", "-journal")
+            )
+        except OSError as exc:
+            raise MigrationBackupError("backup_verification_error") from exc
+        if side_files:
             raise MigrationBackupError("backup_not_self_contained")
 
-        # 3. Fingerprint, write the manifest, then publish both (rename is atomic on one filesystem).
-        sha256 = _sha256_file(partial)
-        size = partial.stat().st_size
+        # 3. Fingerprint the verified copy.
+        try:
+            sha256 = _sha256_file(partial)
+            size = partial.stat().st_size
+        except OSError as exc:
+            raise MigrationBackupError("backup_hash_failed") from exc
         manifest_doc = {
             "manifest_format": MANIFEST_FORMAT,
             "purpose": "pre_migration_backup",
@@ -228,21 +287,29 @@ def create_verified_backup(
                 "source_unchanged": "ok",
             },
         }
+        # 4. Write the manifest as a temporary file.
         try:
-            manifest_partial.write_text(
-                json.dumps(manifest_doc, indent=2, sort_keys=True), encoding="utf-8"
-            )
-            os.replace(partial, final)
+            _write_manifest(manifest_partial, manifest_doc)
+        except (OSError, TypeError, ValueError) as exc:
+            raise MigrationBackupError("manifest_write_failed") from exc
+
+        # 5. Publish: two separate atomic renames, backup first, then manifest. The pair is NOT atomic.
+        try:
+            _publish(partial, final)
         except OSError as exc:
             raise MigrationBackupError("backup_publish_failed") from exc
+        backup_published = True
         try:
-            os.replace(manifest_partial, manifest)
+            _publish(manifest_partial, manifest)
         except OSError as exc:
-            # The backup itself is verified and published: keep it (never delete a verified backup).
+            # The backup is verified and published: keep it (never delete a verified backup). Its
+            # manifest stays as ``*.json.partial`` beside it, so the SHA-256 can still be checked by hand;
+            # list_verified_backups() does not list a backup without its published manifest.
             raise MigrationBackupError("manifest_publish_failed") from exc
     except BaseException:
-        _remove_partial(partial)
-        _remove_partial(manifest_partial)
+        if not backup_published:
+            _remove_partial(partial)
+            _remove_partial(manifest_partial)
         raise
 
     return BackupRecord(
