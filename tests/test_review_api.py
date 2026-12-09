@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from api.dependencies import get_project_root
 from api.main import app
+from api.services import review as svc_review
 from app import provenance as prov
 from db import store
 
@@ -207,10 +208,86 @@ def test_malformed_rules_config_clear_error(root, client):
     (root / "review_rules.json").write_text("{not json")
     _make_run(root, "run-1")
     r = _sync(client)
-    assert r.status_code == 500
+    assert r.status_code == 422
     assert r.json()["detail"]["code"] == "rules_config_invalid"
     assert str(root) not in r.text
     assert _items(client) == []
+
+
+def test_missing_rules_file_uses_defaults(root, client):
+    (root / "review_rules.json").unlink()
+    _make_run(root, "run-1")
+    r = _sync(client)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["active_rules"] == ["R1", "R3"]
+    assert body["rules_source"] == "default"
+    assert body["created"] == 2
+    assert {i["rule_id"] for i in _items(client)} == {"R1", "R3"}
+
+
+def test_rules_file_present_reports_file_source(root, client):
+    _make_run(root, "run-1")
+    assert _sync(client).json()["rules_source"] == "file"
+
+
+def test_default_rules_match_shipped_file():
+    shipped = json.loads((REPO / "review_rules.json").read_text(encoding="utf-8"))["rules"]
+    assert svc_review.DEFAULT_RULES == shipped
+
+
+def test_default_rules_are_not_shared(tmp_path):
+    rules, source = svc_review.load_rules_with_source(tmp_path)
+    assert source == "default"
+    rules["R2"]["enabled"] = True
+    assert svc_review.DEFAULT_RULES["R2"]["enabled"] is False
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{not json",
+        "[]",
+        '{"rules": "x"}',
+        '{"rules": {"R1": {"enabled": "yes"}}}',
+        (
+            '{"rules": {"R1": {"enabled": true}, "R2": {"enabled": false},'
+            ' "R3": {"enabled": true}, "R4": {"enabled": false, "dq_score_below": "low"}}}'
+        ),
+    ],
+)
+def test_malformed_rules_variants_return_422_without_path(root, client, content):
+    (root / "review_rules.json").write_text(content)
+    _make_run(root, "run-1")
+    r = _sync(client)
+    assert r.status_code == 422
+    assert r.json()["detail"]["code"] == "rules_config_invalid"
+    assert str(root) not in r.text
+    assert str(root).replace("\\", "\\\\") not in r.text
+    assert _items(client) == []
+
+
+def test_unknown_rule_returns_422(root, client):
+    cfg = json.loads((root / "review_rules.json").read_text())
+    cfg["rules"]["R9"] = {"enabled": True}
+    (root / "review_rules.json").write_text(json.dumps(cfg))
+    _make_run(root, "run-1")
+    r = _sync(client)
+    assert r.status_code == 422
+    assert r.json()["detail"]["code"] == "rules_config_invalid"
+    assert "R9" in r.json()["detail"]["message"]
+    assert str(root) not in r.text
+
+
+def test_unreadable_rules_file_returns_422_without_path(root, client):
+    (root / "review_rules.json").unlink()
+    (root / "review_rules.json").mkdir()  # exists but cannot be read as a file
+    _make_run(root, "run-1")
+    r = _sync(client)
+    assert r.status_code == 422
+    assert r.json()["detail"]["code"] == "rules_config_invalid"
+    assert str(root) not in r.text
+    assert str(root).replace("\\", "\\\\") not in r.text
 
 
 def test_v1_anomaly_report_generates_no_items(root, client):

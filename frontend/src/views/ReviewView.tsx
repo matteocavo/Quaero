@@ -167,6 +167,7 @@ export function ReviewView() {
               <div className="mt-1 text-xs">
                 Active rules:{' '}
                 {syncResult.active_rules.length ? syncResult.active_rules.map((r) => RULE_LABEL[r] ?? r).join('; ') : 'none'}
+                {syncResult.rules_source === 'default' ? ' (built-in defaults: review_rules.json not found)' : ''}
               </div>
             </Notice>
           </div>
