@@ -7,6 +7,20 @@ documented in their [GitHub Release notes](https://github.com/matteocavo/Quaero/
 
 ## [Unreleased]
 
+### Changed
+- **SQLite schema v4** (#31): an additive migration adds four nullable columns, `runs.owner_instance_id`
+  (TEXT), `runs.owner_pid` (INTEGER), `runs.owner_started_at` (TEXT, ISO-8601 UTC) and
+  `review_events.semantics_version` (INTEGER). Databases at v1, v2 or v3 are upgraded on the first start,
+  after the verified backup of #30 and inside the same transaction. Existing rows are not updated or
+  backfilled: every run and Human Review event recorded before v4 keeps `NULL` in the new columns, and
+  `review_events`/`review_corrections` stay append-only. This change only adds the columns: nothing writes
+  them yet and the API does not expose them. Run ownership and stale-run recovery (#33) and the new acceptance semantics (#34) are
+  not part of this change.
+- **Downgrade limitation**: the migration is one-way. Quaero v0.9.0 refuses a v4 database with
+  `SchemaTooNewError` and does not modify it. To go back to v0.9.0, restore the `quaero-v3-<timestamp>.db`
+  backup taken before the upgrade, following [DATABASE_BACKUP_AND_RESTORE.md](DATABASE_BACKUP_AND_RESTORE.md);
+  anything recorded after the upgrade is not in that backup.
+
 ### Fixed
 - **Verified backup before schema migrations** (#30): when an existing database needs a schema upgrade,
   `init_db()` first takes the write lock, then makes an online SQLite backup through a separate read-only
