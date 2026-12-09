@@ -24,12 +24,15 @@ documented in their [GitHub Release notes](https://github.com/matteocavo/Quaero/
 ### Fixed
 - **Interrupted runs no longer block a project** (#33): every new run records its owner (API instance UUID,
   process id and process start time) in the v4 columns and in `runs/<id>.json`; the run file also records the
-  host name (`owner_host`, no SQLite column). At API startup, before any request is served, a `QUEUED`/`RUNNING`
-  run becomes `FAILED` with `error_code = "interrupted"` only when all of these are proven: it does not belong
-  to the current instance and was created on this machine, no process with that PID and start time is alive
-  (a reused PID with another start time counts as dead), and the project write lease is free (it is held while
-  both stores are written). When anything cannot be proven (runs created before v4 without owner metadata, a
-  process this system cannot inspect, another host, the run file and SQLite disagreeing, SQLite unreadable),
+  host name and, on Linux, the boot ID and the process start ticks (`owner_host`, `owner_boot_id`,
+  `owner_start_ticks`, no SQLite column). Liveness is decided only on identities that clock changes cannot move:
+  the kernel creation time on Windows, boot ID + start ticks on Linux; a PID with no process is dead everywhere,
+  anything else is unknown. At API startup, before any request is served, a `QUEUED`/`RUNNING` run becomes
+  `FAILED` with `error_code = "interrupted"` only when all of these are proven: it does not belong to the current
+  instance and was created on this machine, its owner process is not alive (a reused PID counts as dead), and
+  the project write lease is free (it is held while both stores are written). When anything cannot be proven
+  (runs created before v4 without owner metadata, a process whose identity cannot be read, another host, the run
+  file and SQLite with different statuses, including `QUEUED` vs `RUNNING`, SQLite unreadable),
   the run is not changed: `GET /projects/{p}/runs/{id}` reports `stale_suspected: true`, `/health` reports the
   count in `stale_suspected_runs`, and `POST /projects/{p}/runs/{id}/confirm-interrupted` with
   `{"confirm": true}` closes it after explicit user confirmation, still refusing (409) a live owner or a held

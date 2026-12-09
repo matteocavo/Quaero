@@ -44,19 +44,46 @@ def _sleeper() -> subprocess.Popen:
 
 
 def _owner_of_process(proc: subprocess.Popen, instance: str | None = None) -> dict:
-    started = None
-    for _ in range(50):  # the child may need a moment before its start time is readable
-        started = pid_mod.process_started_at(proc.pid)
-        if started is not None:
+    identity = None
+    for _ in range(50):  # the child may need a moment before its identity is readable
+        identity = pid_mod.process_identity(proc.pid)
+        if identity is not None and identity.started_at is not None:
             break
         time.sleep(0.05)
-    assert started is not None, "start time of a live child process must be readable on CI systems"
+    assert identity is not None and identity.started_at is not None, (
+        "the identity of a live child process must be readable on CI systems"
+    )
     return {
         "owner_instance_id": instance or str(uuid.uuid4()),
         "owner_pid": proc.pid,
-        "owner_started_at": started.isoformat(),
+        "owner_started_at": identity.started_at.isoformat(),
         "owner_host": socket.gethostname(),
+        "owner_boot_id": identity.boot_id,
+        "owner_start_ticks": identity.start_ticks,
     }
+
+
+_RUN_FILE_ONLY = ("owner_host", "owner_boot_id", "owner_start_ticks")
+
+
+def _status(owner: dict) -> str:
+    return pid_mod.owner_status(
+        owner["owner_pid"],
+        owner["owner_started_at"],
+        boot_id=owner.get("owner_boot_id"),
+        start_ticks=owner.get("owner_start_ticks"),
+    )
+
+
+def _reused_pid(owner: dict) -> dict:
+    """The same PID, recorded for another process: change the identity this platform compares."""
+    reused = dict(owner)
+    if owner.get("owner_start_ticks") is not None:  # Linux
+        reused["owner_start_ticks"] = owner["owner_start_ticks"] - 12345
+    else:  # Windows
+        real = pid_mod.parse_started_at(owner["owner_started_at"])
+        reused["owner_started_at"] = (real - timedelta(hours=1)).isoformat()
+    return reused
 
 
 def _kill(proc: subprocess.Popen) -> None:
@@ -91,7 +118,7 @@ def _seed(root: Path, owner: dict | None, status: str = "RUNNING") -> str:
     }
     runner._save_run(root, state)
     store.register_project(PROJECT, str(root / "projects" / PROJECT))
-    db_owner = {k: v for k, v in (owner or {}).items() if k != "owner_host"}  # no v4 column
+    db_owner = {k: v for k, v in (owner or {}).items() if k not in _RUN_FILE_ONLY}  # no v4 column
     store.create_run(run_id, PROJECT, question="q", **db_owner)
     if status in ("RUNNING", "COMPLETED"):
         store.transition_run(run_id, "RUNNING")
@@ -145,23 +172,23 @@ def test_new_run_records_owner_in_both_stores(root: Path) -> None:
     row = store.get_run(state["run_id"])
     for field, value in owner.items():
         assert on_disk[field] == value
-        if field != "owner_host":  # run file only
+        if field not in _RUN_FILE_ONLY:
             assert row[field] == value
     assert owner["owner_host"] == socket.gethostname()
-    assert pid_mod.owner_status(owner["owner_pid"], owner["owner_started_at"]) == "alive"
+    assert _status(owner) == "alive"
 
 
 # ------------------------------------------------------------------------------- process identity
 def test_killed_process_is_dead_even_before_it_is_reaped() -> None:
     proc = _sleeper()
     owner = _owner_of_process(proc)
-    assert pid_mod.owner_status(owner["owner_pid"], owner["owner_started_at"]) == "alive"
+    assert _status(owner) == "alive"
     proc.kill()  # no wait(): a Windows handle stays open, a POSIX zombie stays in the table
     try:
         deadline = time.monotonic() + 10
         status = "alive"
         while time.monotonic() < deadline:
-            status = pid_mod.owner_status(owner["owner_pid"], owner["owner_started_at"])
+            status = _status(owner)
             if status == "dead":
                 break
             time.sleep(0.05)
@@ -227,9 +254,7 @@ def test_live_owner_leaves_run_unchanged(root: Path, live_process) -> None:
 
 
 def test_reused_pid_with_different_start_time_is_dead(root: Path, live_process) -> None:
-    owner = _owner_of_process(live_process)
-    real = pid_mod.parse_started_at(owner["owner_started_at"])
-    owner["owner_started_at"] = (real - timedelta(hours=1)).isoformat()  # same PID, another process
+    owner = _reused_pid(_owner_of_process(live_process))  # same PID, another process
     run_id = _seed(root, owner)
     v = _verdict(reconcile.reconcile_interrupted_runs(root), run_id)
     assert (v.action, v.reason) == ("interrupted", reconcile.REASON_DEAD_OWNER)
@@ -521,3 +546,166 @@ def test_owner_on_another_or_unknown_host_is_only_stale_suspected(
     assert (v.action, v.reason) == ("stale_suspected", reconcile.REASON_OTHER_HOST)
     assert _run_file_bytes(root, run_id) == before
     assert store.get_run(run_id)["status"] == "RUNNING"
+
+
+# ------------------------------------------------- process identity independent of the wall clock
+_T0 = pid_mod.parse_started_at("2026-12-09T08:00:00+00:00")
+_BOOT = "6f2a1c3e-0000-4000-8000-000000000001"
+
+
+def _linux_probe(started_at=_T0, boot_id=_BOOT, start_ticks=4242):
+    return pid_mod.ProcessProbe(
+        "running", started_at=started_at, boot_id=boot_id, start_ticks=start_ticks
+    )
+
+
+def _windows_probe(created=_T0):
+    return pid_mod.ProcessProbe("running", started_at=created, exact_started_at=created)
+
+
+@pytest.mark.parametrize(
+    "probe,recorded,expected",
+    [
+        # Linux: the wall-clock start time moved by 10 s (clock adjusted), boot and ticks identical: alive
+        (_linux_probe(started_at=_T0 + timedelta(seconds=10)), (_T0, _BOOT, 4242), "alive"),
+        (_linux_probe(started_at=_T0 - timedelta(minutes=5)), (_T0, _BOOT, 4242), "alive"),
+        # Linux: same boot, other start ticks: the PID was reused
+        (_linux_probe(), (_T0, _BOOT, 1000), "dead"),
+        # Linux: another boot: every process of the owner's boot is gone
+        (_linux_probe(), (_T0, "another-boot-id", 4242), "dead"),
+        # Linux: identity not recorded or not readable: nothing is proven
+        (_linux_probe(), (_T0, None, None), "unknown"),
+        (_linux_probe(), (_T0, _BOOT, None), "unknown"),
+        (_linux_probe(boot_id=None), (_T0, _BOOT, 4242), "unknown"),
+        # Windows: the kernel creation time is the identity
+        (_windows_probe(), (_T0, None, None), "alive"),
+        (_windows_probe(created=_T0 + timedelta(hours=1)), (_T0, None, None), "dead"),
+        (_windows_probe(), (None, None, None), "unknown"),
+        # other POSIX: the PID exists, nothing else is known
+        (pid_mod.ProcessProbe("running"), (_T0, _BOOT, 4242), "unknown"),
+        # no process at all, on every platform
+        (pid_mod.ProcessProbe("absent"), (_T0, None, None), "dead"),
+    ],
+)
+def test_owner_status_compares_only_reliable_identities(monkeypatch, probe, recorded, expected):
+    monkeypatch.setattr(pid_mod, "probe_process", lambda pid: probe)
+    started, boot_id, ticks = recorded
+    assert (
+        pid_mod.owner_status(
+            4321,
+            started.isoformat() if started else None,
+            boot_id=boot_id,
+            start_ticks=ticks,
+        )
+        == expected
+    )
+
+
+def test_clock_shift_never_fails_a_live_owner(root: Path, live_process, monkeypatch) -> None:
+    """The wall clock moves by more than 2 s after the owner started: the owner stays alive, the run unchanged."""
+    owner = _owner_of_process(live_process)
+    run_id = _seed(root, owner)
+    real_probe = pid_mod.probe_process
+
+    def shifted(pid: int) -> pid_mod.ProcessProbe:
+        probe = real_probe(pid)
+        if probe.started_at is None:
+            return probe
+        # What a clock adjustment changes: the wall-clock derived start time (Linux btime-based value).
+        # The kernel creation time (Windows) and boot ID + start ticks (Linux) are not affected.
+        return pid_mod.ProcessProbe(
+            probe.state,
+            started_at=probe.started_at + timedelta(seconds=7),
+            exact_started_at=probe.exact_started_at,
+            boot_id=probe.boot_id,
+            start_ticks=probe.start_ticks,
+        )
+
+    monkeypatch.setattr(pid_mod, "probe_process", shifted)
+    assert _status(owner) == "alive"
+    v = _verdict(reconcile.reconcile_interrupted_runs(root), run_id)
+    assert (v.action, v.reason) == ("unchanged", reconcile.REASON_OWNER_ALIVE)
+    assert store.get_run(run_id)["status"] == "RUNNING"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux /proc boot time")
+def test_linux_btime_moving_after_clock_adjustment_keeps_owner_alive(
+    root: Path, live_process, monkeypatch
+) -> None:
+    owner = _owner_of_process(live_process)
+    assert owner["owner_boot_id"] and owner["owner_start_ticks"] is not None
+    run_id = _seed(root, owner)
+    real_btime = pid_mod._linux_boot_time()
+    monkeypatch.setattr(
+        pid_mod, "_linux_boot_time", lambda: real_btime + 5
+    )  # kernel recomputed btime
+    probe = pid_mod.probe_process(live_process.pid)
+    recorded = pid_mod.parse_started_at(owner["owner_started_at"])
+    assert probe.started_at - recorded >= timedelta(
+        seconds=4
+    )  # the old comparison would say "dead"
+    assert _status(owner) == "alive"
+    assert _verdict(reconcile.reconcile_interrupted_runs(root), run_id).reason == (
+        reconcile.REASON_OWNER_ALIVE
+    )
+
+
+# --------------------------------------------------------------- JSON / SQLite status matrix
+@pytest.mark.parametrize(
+    "file_status,db_status",
+    [
+        ("RUNNING", "QUEUED"),
+        ("QUEUED", "RUNNING"),
+        ("RUNNING", "COMPLETED"),
+        ("RUNNING", "FAILED"),
+        ("QUEUED", "FAILED"),
+        ("COMPLETED", "RUNNING"),
+        ("FAILED", "QUEUED"),  # FAILED without a reconciliation record: not this module's decision
+    ],
+)
+def test_any_status_difference_is_only_stale_suspected(
+    root: Path, dead_owner: dict, file_status: str, db_status: str
+) -> None:
+    run_id = _seed(root, dead_owner)
+    state = _json(root, run_id)
+    state["status"] = file_status
+    runner._save_run(root, state)
+    _set_db_status(run_id, db_status)
+    before_file, before_row = _run_file_bytes(root, run_id), store.get_run(run_id)
+    v = _verdict(reconcile.reconcile_interrupted_runs(root), run_id)
+    assert v.action == "stale_suspected"
+    assert v.reason.startswith(reconcile.REASON_STORES_INCONSISTENT)
+    assert _run_file_bytes(root, run_id) == before_file
+    assert store.get_run(run_id) == before_row
+
+
+def test_different_terminal_statuses_are_never_examined(root: Path, dead_owner: dict) -> None:
+    run_id = _seed(root, dead_owner, status="COMPLETED")
+    state = _json(root, run_id)
+    state["status"] = "FAILED"
+    runner._save_run(root, state)
+    before_file, before_row = _run_file_bytes(root, run_id), store.get_run(run_id)
+    assert all(v.run_id != run_id for v in reconcile.reconcile_interrupted_runs(root))
+    assert _run_file_bytes(root, run_id) == before_file
+    assert store.get_run(run_id) == before_row
+
+
+@pytest.mark.parametrize("db_status", ["QUEUED", "RUNNING"])
+def test_partial_reconciliation_completed_for_queued_or_running_sqlite(
+    root: Path, dead_owner: dict, db_status: str
+) -> None:
+    run_id = _seed(root, dead_owner)
+    _set_db_status(run_id, db_status)
+    state = _json(root, run_id)
+    state.update(
+        status="FAILED",
+        error="Interrupted",
+        error_code="interrupted",
+        reconciliation={"at": "2026-12-09T00:00:00+00:00", "reason": "x", "by_instance": "y"},
+    )
+    runner._save_run(root, state)
+    before_file = _run_file_bytes(root, run_id)
+    v = _verdict(reconcile.reconcile_interrupted_runs(root), run_id)
+    assert (v.action, v.reason) == ("interrupted", reconcile.REASON_PARTIAL_COMPLETED)
+    assert store.get_run(run_id)["status"] == "FAILED"
+    assert _run_file_bytes(root, run_id) == before_file  # the run file was already final

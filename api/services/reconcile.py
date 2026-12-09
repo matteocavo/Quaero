@@ -8,14 +8,16 @@ marks it ``FAILED`` with ``error_code = "interrupted"`` **only** when all of the
 
 1. it does not belong to the current API instance, and it was created on this machine (``owner_host`` in the
    run file: a PID says nothing about a process on another PC sharing a synced project folder);
-2. no process with the recorded PID *and* start time is alive (a reused PID with another start time is dead);
+2. the owner process is proven gone (:func:`app.process_identity.owner_status`): no process has the PID, or
+   the process with that PID has another identity (Windows kernel creation time; Linux boot ID + start ticks).
+   A start time recomputed from the wall clock is never compared;
 3. the project write lease is free. It is taken, non-blocking, and held while both stores are written.
 
-If any condition cannot be proven (a pre-v4 run without owner metadata, a start time this system cannot read,
-run file and SQLite disagreeing, SQLite unreadable, an invalid project name), the run is left unchanged and only
-reported as *stale suspected*. One exception to "disagreeing": a run file already marked FAILED/interrupted by
-an earlier reconciliation whose SQLite write did not happen; the three conditions are proven again before
-SQLite is completed. Closing such a run
+If any condition cannot be proven (a pre-v4 run without owner metadata, a process identity this system cannot
+read, run file and SQLite with different statuses, SQLite unreadable, an invalid project name), the run is left
+unchanged and only reported as *stale suspected* (see :func:`_inconsistency` for the status rule). One
+exception: a run file already marked FAILED/interrupted by an earlier reconciliation whose SQLite write did not
+happen; the three conditions are proven again before SQLite is completed. Closing a stale suspected run
 needs an explicit user confirmation (:func:`confirm_interrupted`), which still refuses when the owner is proven
 alive or the lease is held.
 
@@ -167,8 +169,13 @@ def _is_partial_reconciliation(json_state: dict[str, Any]) -> bool:
 def _inconsistency(json_state: dict[str, Any] | None, db_row: dict[str, Any] | None) -> str | None:
     """Why the two stores disagree about an active run, or None when they agree.
 
-    Run files are written first and SQLite is best effort, so any disagreement is a write that may have failed
-    half-way: nothing is decided automatically on it.
+    Conservative rule: the statuses must be **identical**. Run files are written first and SQLite is a secondary,
+    best-effort store, so any difference (QUEUED vs RUNNING either way, active vs terminal either way) is a write
+    that failed or was cut half-way, and the stores no longer tell one story: the run is only reported
+    ``stale_suspected``. The single exception is a run file already marked FAILED/interrupted by an earlier
+    reconciliation (``reconciliation`` record present) while SQLite is still QUEUED/RUNNING: that is this module's
+    own half-written decision, completed only after the same proofs are made again. Runs that are terminal in both
+    stores are never examined, even when their terminal statuses differ.
     """
     if json_state is None:
         return "run file missing"
@@ -176,16 +183,27 @@ def _inconsistency(json_state: dict[str, Any] | None, db_row: dict[str, Any] | N
         return "SQLite row missing"
     if db_row.get("project_name") != json_state.get("project"):
         return "project differs"
-    json_active = json_state.get("status") in _ACTIVE
-    db_active = db_row.get("status") in _ACTIVE
-    if json_active != db_active and not _is_partial_reconciliation(json_state):
-        return f"status differs (file {json_state.get('status')}, SQLite {db_row.get('status')})"
+    json_status, db_status = json_state.get("status"), db_row.get("status")
+    partial = _is_partial_reconciliation(json_state) and db_status in _ACTIVE
+    if json_status != db_status and not partial:
+        return f"status differs (file {json_status}, SQLite {db_status})"
     json_owner, db_owner = _owner_fields(json_state), _owner_fields(db_row)
     if json_owner and db_owner and json_owner != db_owner:
         return "owner metadata differs"
     if bool(json_owner) != bool(db_owner):
         return "owner metadata in one store only"
     return None
+
+
+def _liveness(owner: dict[str, Any], json_state: dict[str, Any] | None) -> str:
+    """Owner liveness from the v4 metadata plus the Linux identity kept in the run file."""
+    extra = json_state or {}
+    return owner_status(
+        owner["owner_pid"],
+        owner["owner_started_at"],
+        boot_id=extra.get("owner_boot_id"),
+        start_ticks=extra.get("owner_start_ticks"),
+    )
 
 
 def _lease_dirs(project_root: Path, project: str) -> list[Path]:
@@ -285,7 +303,7 @@ def _verdict_for(
     if (json_state or {}).get("owner_host") != runner.current_owner()["owner_host"]:
         # Missing, or another machine / container: this system's process table says nothing about it.
         return verdict("stale_suspected", REASON_OTHER_HOST)
-    liveness = owner_status(owner["owner_pid"], owner["owner_started_at"])
+    liveness = _liveness(owner, json_state)
     if liveness == "alive":
         return verdict("unchanged", REASON_OWNER_ALIVE)
     if liveness != "dead":
@@ -367,7 +385,7 @@ def confirm_interrupted(project_root: Path, project: str, run_id: str) -> dict[s
         raise ReconcileError(
             409, "run_owned_by_this_instance", "This API instance is executing the run."
         )
-    if owner and owner_status(owner["owner_pid"], owner["owner_started_at"]) == "alive":
+    if owner and _liveness(owner, state) == "alive":
         raise ReconcileError(409, "owner_alive", "The process that owns the run is still running.")
     try:
         with _project_leases(project_root, project):

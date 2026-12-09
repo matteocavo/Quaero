@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from api.schemas import RunStatus
-from app.process_identity import process_started_at
+from app.process_identity import process_identity
 from kpi_engine.question_interpreter import QuestionInterpretationError
 
 LOGGER = logging.getLogger(__name__)
@@ -91,14 +91,19 @@ def current_owner() -> dict[str, Any]:
     the process start time. The system reuses PIDs; PID + start time identifies one process.
     """
     pid = os.getpid()
-    started = process_started_at(pid)
+    identity = process_identity(pid)
+    started = identity.started_at if identity else None
     return {
         "owner_instance_id": str(uuid.uuid4()),
         "owner_pid": pid,
         "owner_started_at": started.isoformat() if started else None,
-        # Run file only (no SQLite column): a PID means something only on the machine (and PID namespace)
-        # that issued it, and a synced project folder can be shared by several machines.
+        # Run file only (schema v4 has no column for these):
+        # a PID means something only on the machine (and PID namespace) that issued it, and a synced project
+        # folder can be shared by several machines;
         "owner_host": socket.gethostname(),
+        # Linux process identity (None elsewhere): boot ID and monotonic start ticks, immune to clock changes.
+        "owner_boot_id": identity.boot_id if identity else None,
+        "owner_start_ticks": identity.start_ticks if identity else None,
     }
 
 
@@ -257,7 +262,7 @@ def _db_create_run(
             owner_instance_id=owner["owner_instance_id"],
             owner_pid=owner["owner_pid"],
             owner_started_at=owner["owner_started_at"],
-        )  # owner_host stays in the run file: schema v4 has no column for it
+        )  # owner_host, owner_boot_id, owner_start_ticks stay in the run file: no v4 column
     except Exception as exc:
         LOGGER.warning("DB: could not create run %r: %s", run_id, exc)
 
