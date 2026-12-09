@@ -216,12 +216,41 @@ def _sync_locked(project_dir: Path, project: str, rules: dict[str, Any]) -> dict
 
 
 # --------------------------------------------------------------------------- views
-def correction_overlay(item: dict[str, Any]) -> dict[str, Any] | None:
-    """Latest correction, only while the item is CORRECTED (history is never deleted)."""
-    if item["status"] != "CORRECTED":
-        return None
+LEGACY_ACCEPT_NOTE = "Decided under v0.9.0 rules: correction not applied to the effective value"
+
+
+def correction_state(item: dict[str, Any]) -> tuple[dict[str, Any] | None, bool, str | None]:
+    """(correction, applied, note) for the item's current status. History is never deleted.
+
+    - CORRECTED: the latest correction is applied.
+    - ACCEPTED from CORRECTED: applied only if the accepting event carries semantics v2 or later
+      (#34). An acceptance written under v0.9.0 (semantics_version NULL) keeps the v0.9.0 result,
+      the original value, and is labelled; its correction is still returned, not applied.
+    - Any other status: no correction applies.
+    """
+    status = item["status"]
+    if status == "CORRECTED":
+        row = store.latest_review_correction(item["id"])
+        return (json.loads(row["payload_json"]), True, None) if row else (None, False, None)
+    if status != "ACCEPTED":
+        return None, False, None
+    event = store.latest_accepting_event(item["id"])
+    if event is None or event["from_status"] != "CORRECTED":
+        return None, False, None
     row = store.latest_review_correction(item["id"])
-    return json.loads(row["payload_json"]) if row else None
+    if row is None:
+        return None, False, None
+    corr = json.loads(row["payload_json"])
+    version = event.get("semantics_version")
+    if version is not None and version >= 2:
+        return corr, True, None
+    return corr, False, LEGACY_ACCEPT_NOTE
+
+
+def correction_overlay(item: dict[str, Any]) -> dict[str, Any] | None:
+    """The correction applied to the effective value, if any."""
+    corr, applied, _ = correction_state(item)
+    return corr if applied else None
 
 
 def item_view(item: dict[str, Any], detail: bool = False) -> dict[str, Any]:
@@ -241,14 +270,16 @@ def item_view(item: dict[str, Any], detail: bool = False) -> dict[str, Any]:
     }
     if detail:
         original = json.loads(item["original_json"])
-        corr = correction_overlay(item)
+        corr, applied, note = correction_state(item)
         effective = dict(original)
-        if corr:
+        if corr and applied:
             effective[corr["field"]] = corr["to_value"]
         out.update(
             original=original,
             effective=effective,
             correction=corr,
+            correction_applied=applied,
+            semantics_note=note,
             artifact_sha256=item["artifact_sha256"],
         )
     return out

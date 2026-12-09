@@ -34,6 +34,8 @@ function item(over: Partial<ReviewItemDetail> = {}): ReviewItemDetail {
     original: { impact: 'high' },
     effective: { impact: 'high' },
     correction: null,
+    correction_applied: false,
+    semantics_note: null,
     artifact_sha256: 'x',
     ...over,
   } as ReviewItemDetail;

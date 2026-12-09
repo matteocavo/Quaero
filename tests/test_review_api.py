@@ -560,11 +560,57 @@ def test_rejected_after_corrected_ignores_overlay_but_keeps_history(synced):
     d = synced.get(f"/review/items/{i['id']}", headers=H).json()
     assert d["status"] == "REJECTED"
     assert d["effective"]["outlier_flag"] is True  # overlay no longer applies
+    assert d["correction"] is None and d["correction_applied"] is False
+    assert d["semantics_note"] is None
     assert store.latest_review_correction(i["id"]) is not None  # history preserved
     kinds = [
         e["to_status"] for e in synced.get(f"/review/items/{i['id']}/events", headers=H).json()
     ]
     assert kinds == ["CORRECTED", "REJECTED"]
+
+
+def test_accepted_after_corrected_keeps_corrected_value(synced):
+    """#34: under semantics v2 the accepted correction stays effective."""
+    i = _find(synced, "anomaly", "streams|iqr")
+    c = _decide(
+        synced,
+        i["id"],
+        "CORRECTED",
+        correction={"field": "impact", "to_value": "low", "justification": "benign"},
+    )
+    assert c.status_code == 200, c.text
+    assert c.json()["event"]["semantics_version"] == store.REVIEW_SEMANTICS_VERSION == 2
+    done = _decide(
+        synced,
+        i["id"],
+        "ACCEPTED",
+        expected_status="CORRECTED",
+        client_request_id="req-accept-corrected",
+    )
+    assert done.status_code == 200, done.text
+    body = done.json()
+    assert body["event"]["semantics_version"] == 2
+    d = synced.get(f"/review/items/{i['id']}", headers=H).json()
+    assert d["status"] == "ACCEPTED"
+    assert d["original"]["impact"] == "high"
+    assert d["effective"]["impact"] == "low"
+    assert d["correction"]["to_value"] == "low"
+    assert d["correction_applied"] is True and d["semantics_note"] is None
+    assert body["item"] == d
+    events = synced.get(f"/review/items/{i['id']}/events", headers=H).json()
+    assert [(e["to_status"], e["semantics_version"]) for e in events] == [
+        ("CORRECTED", 2),
+        ("ACCEPTED", 2),
+    ]
+
+
+def test_direct_accept_has_no_correction(synced):
+    i = _find(synced, "dq", "streams")
+    _decide(synced, i["id"], "ACCEPTED")
+    d = synced.get(f"/review/items/{i['id']}", headers=H).json()
+    assert d["effective"] == d["original"]
+    assert d["correction"] is None and d["correction_applied"] is False
+    assert d["semantics_note"] is None
 
 
 def test_no_auto_apply_to_pipeline_artifacts(root, synced):

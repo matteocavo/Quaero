@@ -22,6 +22,15 @@ documented in their [GitHub Release notes](https://github.com/matteocavo/Quaero/
   anything recorded after the upgrade is not in that backup.
 
 ### Fixed
+- **Accepting a corrected Human Review item keeps the corrected value** (#34): every new decision event is
+  written with `review_events.semantics_version = 2`. When a CORRECTED item is ACCEPTED under semantics 2,
+  the correction stays in the effective value; CORRECTED then REJECTED still shows the original. Items
+  accepted after a correction under v0.9.0 (events with `semantics_version` NULL) are not reinterpreted: they
+  keep the original effective value and are labelled "Decided under v0.9.0 rules: correction not applied to
+  the effective value", with the correction still shown as recorded. No existing `review_events` or
+  `review_corrections` row is modified and nothing is backfilled. The item detail response adds
+  `correction_applied` and `semantics_note`, and the events response adds `semantics_version`.
+  Behaviour change: from this version, new acceptances of corrected items display the corrected value.
 - **Interrupted runs no longer block a project** (#33): every new run records its owner (API instance UUID,
   process id and process start time) in the v4 columns and in `runs/<id>.json`; the run file also records the
   host name and, on Linux, the boot ID and the process start ticks (`owner_host`, `owner_boot_id`,

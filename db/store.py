@@ -684,6 +684,11 @@ def latest_run_artifact(
 # Human review (v0.9): items, events, corrections
 # ---------------------------------------------------------------------------
 
+# Decision semantics written on every new review event (#34). NULL on events written before
+# v0.9.1 = v0.9.0 semantics (CORRECTED -> ACCEPTED drops the correction from the effective value);
+# 2 = the accepted correction stays effective. Existing events are never rewritten.
+REVIEW_SEMANTICS_VERSION = 2
+
 REVIEW_TRANSITIONS: dict[str, frozenset[str]] = {
     "REVIEW_REQUIRED": frozenset({"ACCEPTED", "CORRECTED", "REJECTED"}),
     "CORRECTED": frozenset({"ACCEPTED", "REJECTED"}),
@@ -855,8 +860,8 @@ def get_review_item(item_id: int, db_path: Path | None = None) -> dict[str, Any]
 def list_review_events(item_id: int, db_path: Path | None = None) -> list[dict[str, Any]]:
     with get_connection(db_path) as conn:
         rows = conn.execute(
-            "SELECT id, item_id, from_status, to_status, reviewer, reviewer_source, reason, at "
-            "FROM review_events WHERE item_id = ? ORDER BY id",
+            "SELECT id, item_id, from_status, to_status, reviewer, reviewer_source, reason, at, "
+            "semantics_version FROM review_events WHERE item_id = ? ORDER BY id",
             (item_id,),
         ).fetchall()
     return [dict(r) for r in rows]
@@ -866,6 +871,17 @@ def latest_review_correction(item_id: int, db_path: Path | None = None) -> dict[
     with get_connection(db_path) as conn:
         row = conn.execute(
             "SELECT * FROM review_corrections WHERE item_id = ? ORDER BY id DESC LIMIT 1",
+            (item_id,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def latest_accepting_event(item_id: int, db_path: Path | None = None) -> dict[str, Any] | None:
+    """The event that moved the item to ACCEPTED (ACCEPTED is terminal: at most one)."""
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM review_events WHERE item_id = ? AND to_status = 'ACCEPTED' "
+            "ORDER BY id DESC LIMIT 1",
             (item_id,),
         ).fetchone()
     return dict(row) if row else None
@@ -963,9 +979,18 @@ def apply_review_decision(
                 raise ReviewConflictError("stale_status", "Item changed concurrently; reload.")
             cur = conn.execute(
                 "INSERT INTO review_events(item_id, from_status, to_status, reviewer, "
-                "reviewer_source, reason, client_request_id, at) "
-                "VALUES (?, ?, ?, ?, 'declared', ?, ?, ?)",
-                (item_id, current, to_status, reviewer, reason, client_request_id, now),
+                "reviewer_source, reason, client_request_id, at, semantics_version) "
+                "VALUES (?, ?, ?, ?, 'declared', ?, ?, ?, ?)",
+                (
+                    item_id,
+                    current,
+                    to_status,
+                    reviewer,
+                    reason,
+                    client_request_id,
+                    now,
+                    REVIEW_SEMANTICS_VERSION,
+                ),
             )
             event_id = cur.lastrowid
             if correction_json is not None:
