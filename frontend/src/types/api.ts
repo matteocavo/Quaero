@@ -7,6 +7,8 @@ export type RunStatus = 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED';
 export interface HealthResponse {
   status: string;
   version: string;
+  /** Active runs whose liveness startup reconciliation could not prove. */
+  stale_suspected_runs?: number;
 }
 
 export interface ProjectSummary {

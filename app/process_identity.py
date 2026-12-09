@@ -19,9 +19,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-#: Two start times this close are the same process. Windows reports the creation time to the microsecond;
-#: Linux derives it from clock ticks and an integer boot time, identical on every read within one boot.
-START_TIME_TOLERANCE = timedelta(seconds=1)
+#: Two start times this close are the same process. Windows reports the creation time to the microsecond.
+#: Linux derives it from clock ticks plus the boot time in /proc/stat, an integer that the kernel recomputes from
+#: the wall clock and that can move by about a second after clock adjustments: the margin absorbs that. A reused
+#: PID belongs to a process started after the owner died, normally minutes or hours later.
+START_TIME_TOLERANCE = timedelta(seconds=2)
 
 ProcessState = Literal["running", "absent", "unknown"]
 OwnerStatus = Literal["alive", "dead", "unknown"]

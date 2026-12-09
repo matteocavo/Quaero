@@ -27,6 +27,10 @@ class RunStatus(str, Enum):
 class HealthResponse(BaseModel):
     status: str = "ok"
     version: str = "1.0.0"
+    stale_suspected_runs: int = Field(
+        default=0,
+        description="Active runs whose liveness startup reconciliation could not prove (#33).",
+    )
 
 
 # ---------------------------------------------------------------------------

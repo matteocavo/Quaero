@@ -23,15 +23,19 @@ documented in their [GitHub Release notes](https://github.com/matteocavo/Quaero/
 
 ### Fixed
 - **Interrupted runs no longer block a project** (#33): every new run records its owner (API instance UUID,
-  process id and process start time) in the v4 columns and in `runs/<id>.json`. At API startup, before any
-  request is served, a `QUEUED`/`RUNNING` run becomes `FAILED` with `error_code = "interrupted"` only when all
-  of these are proven: it does not belong to the current instance, no process with that PID and start time is
-  alive (a reused PID with another start time counts as dead), and the project write lease is free (it is held
-  while both stores are written). When anything cannot be proven, including runs created before v4 without
-  owner metadata, the run is not changed: `GET /projects/{p}/runs/{id}` reports `stale_suspected: true`, and
-  `POST /projects/{p}/runs/{id}/confirm-interrupted` with `{"confirm": true}` closes it after explicit user
-  confirmation, still refusing (409) a live owner or a held lease. `COMPLETED` runs and artifacts are never
-  touched. Reporting stale runs in `/health` belongs to #36; no UI control is added yet.
+  process id and process start time) in the v4 columns and in `runs/<id>.json`; the run file also records the
+  host name (`owner_host`, no SQLite column). At API startup, before any request is served, a `QUEUED`/`RUNNING`
+  run becomes `FAILED` with `error_code = "interrupted"` only when all of these are proven: it does not belong
+  to the current instance and was created on this machine, no process with that PID and start time is alive
+  (a reused PID with another start time counts as dead), and the project write lease is free (it is held while
+  both stores are written). When anything cannot be proven (runs created before v4 without owner metadata, a
+  process this system cannot inspect, another host, the run file and SQLite disagreeing, SQLite unreadable),
+  the run is not changed: `GET /projects/{p}/runs/{id}` reports `stale_suspected: true`, `/health` reports the
+  count in `stale_suspected_runs`, and `POST /projects/{p}/runs/{id}/confirm-interrupted` with
+  `{"confirm": true}` closes it after explicit user confirmation, still refusing (409) a live owner or a held
+  lease. A reconciliation interrupted between the run-file write and the SQLite write is completed at the next
+  start, after the same proofs. Every reconciled run is logged. `COMPLETED` runs and artifacts are never
+  touched. The `/health` status code and degraded states remain #36; no UI control is added yet.
 - **Verified backup before schema migrations** (#30): when an existing database needs a schema upgrade,
   `init_db()` first takes the write lock, then makes an online SQLite backup through a separate read-only
   connection and verifies it (integrity check, foreign-key check, per-table row counts, schema version,

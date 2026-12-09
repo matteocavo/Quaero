@@ -6,12 +6,16 @@ Runs execute in FastAPI ``BackgroundTasks``: if the API process exits (launcher 
 At API startup only, before requests are served, :func:`reconcile_interrupted_runs` looks at every active run and
 marks it ``FAILED`` with ``error_code = "interrupted"`` **only** when all of these are proven:
 
-1. it does not belong to the current API instance;
+1. it does not belong to the current API instance, and it was created on this machine (``owner_host`` in the
+   run file: a PID says nothing about a process on another PC sharing a synced project folder);
 2. no process with the recorded PID *and* start time is alive (a reused PID with another start time is dead);
 3. the project write lease is free. It is taken, non-blocking, and held while both stores are written.
 
 If any condition cannot be proven (a pre-v4 run without owner metadata, a start time this system cannot read,
-an invalid project name), the run is left unchanged and only reported as *stale suspected*. Closing such a run
+run file and SQLite disagreeing, SQLite unreadable, an invalid project name), the run is left unchanged and only
+reported as *stale suspected*. One exception to "disagreeing": a run file already marked FAILED/interrupted by
+an earlier reconciliation whose SQLite write did not happen; the three conditions are proven again before
+SQLite is completed. Closing such a run
 needs an explicit user confirmation (:func:`confirm_interrupted`), which still refuses when the owner is proven
 alive or the lease is held.
 
@@ -55,6 +59,10 @@ REASON_NO_OWNER = "owner_metadata_missing"
 REASON_LIVENESS_UNKNOWN = "owner_liveness_unknown"
 REASON_INVALID_PROJECT = "invalid_project"
 REASON_CONFIRMED = "confirmed_by_user"
+REASON_STORES_INCONSISTENT = "stores_inconsistent"
+REASON_DB_UNAVAILABLE = "sqlite_unavailable"
+REASON_PARTIAL_COMPLETED = "partial_reconciliation_completed"
+REASON_OTHER_HOST = "owner_host_unverified"
 
 
 @dataclass(frozen=True)
@@ -97,7 +105,8 @@ def _now() -> str:
 
 
 # ------------------------------------------------------------------------------------------- candidates
-def _json_active_runs(project_root: Path) -> dict[str, dict[str, Any]]:
+def _json_runs(project_root: Path) -> dict[str, dict[str, Any]]:
+    """Every readable run file (any status), by run id."""
     found: dict[str, dict[str, Any]] = {}
     for run_file in runner._runs_dir(project_root).glob("*.json"):
         try:
@@ -107,12 +116,13 @@ def _json_active_runs(project_root: Path) -> dict[str, dict[str, Any]]:
                 "reconcile: unreadable run file %s skipped", run_file.name, exc_info=True
             )
             continue
-        if not isinstance(state, dict):
-            continue
-        run_id = state.get("run_id")
-        if state.get("status") in _ACTIVE and run_id == run_file.stem:
-            found[run_id] = state
+        if isinstance(state, dict) and state.get("run_id") == run_file.stem:
+            found[run_file.stem] = state
     return found
+
+
+class _DbUnavailable(Exception):
+    pass
 
 
 def _db_active_runs() -> dict[str, dict[str, Any]]:
@@ -120,17 +130,62 @@ def _db_active_runs() -> dict[str, dict[str, Any]]:
         from db import store
 
         return {row["run_id"]: row for row in store.list_active_runs()}
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError) as exc:
         LOGGER.warning("reconcile: SQLite active runs unavailable", exc_info=True)
-        return {}
+        raise _DbUnavailable from exc
+
+
+def _db_run(run_id: str) -> dict[str, Any] | None:
+    try:
+        from db import store
+
+        return store.get_run(run_id)
+    except (sqlite3.Error, OSError) as exc:
+        raise _DbUnavailable from exc
+
+
+def _owner_fields(source: dict[str, Any] | None) -> dict[str, Any]:
+    if source and all(source.get(f) is not None for f in _OWNER_FIELDS):
+        return {f: source[f] for f in _OWNER_FIELDS}
+    return {}
 
 
 def _owner_of(json_state: dict[str, Any] | None, db_row: dict[str, Any] | None) -> dict[str, Any]:
     """Owner metadata, from the run file first (primary store), else from SQLite."""
-    for source in (json_state, db_row):
-        if source and all(source.get(f) is not None for f in _OWNER_FIELDS):
-            return {f: source[f] for f in _OWNER_FIELDS}
-    return {}
+    return _owner_fields(json_state) or _owner_fields(db_row)
+
+
+def _is_partial_reconciliation(json_state: dict[str, Any]) -> bool:
+    """A run file already marked FAILED/interrupted by a reconciliation whose SQLite write did not happen."""
+    return (
+        json_state.get("status") == RunStatus.FAILED.value
+        and json_state.get("error_code") == INTERRUPTED
+        and isinstance(json_state.get("reconciliation"), dict)
+    )
+
+
+def _inconsistency(json_state: dict[str, Any] | None, db_row: dict[str, Any] | None) -> str | None:
+    """Why the two stores disagree about an active run, or None when they agree.
+
+    Run files are written first and SQLite is best effort, so any disagreement is a write that may have failed
+    half-way: nothing is decided automatically on it.
+    """
+    if json_state is None:
+        return "run file missing"
+    if db_row is None:
+        return "SQLite row missing"
+    if db_row.get("project_name") != json_state.get("project"):
+        return "project differs"
+    json_active = json_state.get("status") in _ACTIVE
+    db_active = db_row.get("status") in _ACTIVE
+    if json_active != db_active and not _is_partial_reconciliation(json_state):
+        return f"status differs (file {json_state.get('status')}, SQLite {db_row.get('status')})"
+    json_owner, db_owner = _owner_fields(json_state), _owner_fields(db_row)
+    if json_owner and db_owner and json_owner != db_owner:
+        return "owner metadata differs"
+    if bool(json_owner) != bool(db_owner):
+        return "owner metadata in one store only"
+    return None
 
 
 def _lease_dirs(project_root: Path, project: str) -> list[Path]:
@@ -138,9 +193,8 @@ def _lease_dirs(project_root: Path, project: str) -> list[Path]:
     if not isinstance(project, str) or not project.strip():
         raise ValueError("missing project name")
     base = os.path.realpath(project_root / "projects")
-    dirs: dict[
-        str, Path
-    ] = {}  # keyed case-insensitively where the filesystem is: one lease per directory
+    # Keyed case-insensitively where the filesystem is: one lease per directory.
+    dirs: dict[str, Path] = {}
     for name in (project, normalize_name(project)):
         target = os.path.realpath(os.path.join(base, name))
         if not target.startswith(base + os.sep):
@@ -220,25 +274,31 @@ def _verdict_for(
     def verdict(action: Action, reason: str) -> RunVerdict:
         return RunVerdict(run_id=run_id, project=project, action=action, reason=reason)
 
+    problem = _inconsistency(json_state, db_row)
+    if problem is not None:
+        return verdict("stale_suspected", f"{REASON_STORES_INCONSISTENT}: {problem}")
+    partial = json_state is not None and _is_partial_reconciliation(json_state)
     if not owner:
         return verdict("stale_suspected", REASON_NO_OWNER)
     if owner["owner_instance_id"] == current_instance:
         return verdict("unchanged", REASON_CURRENT_INSTANCE)
+    if (json_state or {}).get("owner_host") != runner.current_owner()["owner_host"]:
+        # Missing, or another machine / container: this system's process table says nothing about it.
+        return verdict("stale_suspected", REASON_OTHER_HOST)
     liveness = owner_status(owner["owner_pid"], owner["owner_started_at"])
     if liveness == "alive":
         return verdict("unchanged", REASON_OWNER_ALIVE)
     if liveness != "dead":
         return verdict("stale_suspected", REASON_LIVENESS_UNKNOWN)
+    reason = REASON_PARTIAL_COMPLETED if partial else REASON_DEAD_OWNER
     try:
         with _project_leases(project_root, project):
-            _mark_interrupted(
-                project_root, run_id, project, owner, REASON_DEAD_OWNER, current_instance
-            )
+            _mark_interrupted(project_root, run_id, project, owner, reason, current_instance)
     except prov.ProjectBusyError:
         return verdict("unchanged", REASON_LEASE_HELD)
     except ValueError:
         return verdict("stale_suspected", REASON_INVALID_PROJECT)
-    return verdict("interrupted", REASON_DEAD_OWNER)
+    return verdict("interrupted", reason)
 
 
 # ----------------------------------------------------------------------------------------------- public
@@ -249,29 +309,35 @@ def reconcile_interrupted_runs(project_root: Path) -> list[RunVerdict]:
     unchanged and logged.
     """
     current_instance = runner.current_owner()["owner_instance_id"]
-    json_runs = _json_active_runs(project_root)
-    db_runs = _db_active_runs()
+    json_runs = _json_runs(project_root)
+    json_active = [r for r, s in json_runs.items() if s.get("status") in _ACTIVE]
+    try:
+        db_active = _db_active_runs()
+    except _DbUnavailable:
+        db_active = None  # SQLite cannot be read: nothing can be cross-checked, nothing is changed
+    candidates = dict.fromkeys([*json_active, *(db_active or {})])
+
     verdicts: list[RunVerdict] = []
     stale: dict[str, str] = {}
-    for run_id in dict.fromkeys([*json_runs, *db_runs]):
+    for run_id in candidates:
+        json_state = json_runs.get(run_id)
         try:
-            v = _verdict_for(
-                project_root, run_id, json_runs.get(run_id), db_runs.get(run_id), current_instance
-            )
+            if db_active is None:
+                project = (json_state or {}).get("project", "")
+                v = RunVerdict(run_id, project, "stale_suspected", REASON_DB_UNAVAILABLE)
+            else:
+                db_row = db_active.get(run_id) or _db_run(run_id)
+                v = _verdict_for(project_root, run_id, json_state, db_row, current_instance)
         except Exception:
             LOGGER.exception("reconcile: run %s left unchanged after an error", run_id)
             continue
         verdicts.append(v)
         if v.action == "stale_suspected":
             stale[run_id] = v.reason
+        LOGGER.warning("run reconciliation event: %s", asdict(v))  # one diagnostic event per run
     with _stale_lock:
         _stale_suspected.clear()
         _stale_suspected.update(stale)
-    if verdicts:
-        LOGGER.warning(
-            "run reconciliation: %s",
-            [asdict(v) for v in verdicts],
-        )
     return verdicts
 
 

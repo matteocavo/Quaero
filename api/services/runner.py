@@ -96,6 +96,9 @@ def current_owner() -> dict[str, Any]:
         "owner_instance_id": str(uuid.uuid4()),
         "owner_pid": pid,
         "owner_started_at": started.isoformat() if started else None,
+        # Run file only (no SQLite column): a PID means something only on the machine (and PID namespace)
+        # that issued it, and a synced project folder can be shared by several machines.
+        "owner_host": socket.gethostname(),
     }
 
 
@@ -254,7 +257,7 @@ def _db_create_run(
             owner_instance_id=owner["owner_instance_id"],
             owner_pid=owner["owner_pid"],
             owner_started_at=owner["owner_started_at"],
-        )
+        )  # owner_host stays in the run file: schema v4 has no column for it
     except Exception as exc:
         LOGGER.warning("DB: could not create run %r: %s", run_id, exc)
 

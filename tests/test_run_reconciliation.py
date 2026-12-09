@@ -9,6 +9,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -53,6 +55,7 @@ def _owner_of_process(proc: subprocess.Popen, instance: str | None = None) -> di
         "owner_instance_id": instance or str(uuid.uuid4()),
         "owner_pid": proc.pid,
         "owner_started_at": started.isoformat(),
+        "owner_host": socket.gethostname(),
     }
 
 
@@ -88,7 +91,8 @@ def _seed(root: Path, owner: dict | None, status: str = "RUNNING") -> str:
     }
     runner._save_run(root, state)
     store.register_project(PROJECT, str(root / "projects" / PROJECT))
-    store.create_run(run_id, PROJECT, question="q", **(owner or {}))
+    db_owner = {k: v for k, v in (owner or {}).items() if k != "owner_host"}  # no v4 column
+    store.create_run(run_id, PROJECT, question="q", **db_owner)
     if status in ("RUNNING", "COMPLETED"):
         store.transition_run(run_id, "RUNNING")
     if status == "COMPLETED":
@@ -141,7 +145,9 @@ def test_new_run_records_owner_in_both_stores(root: Path) -> None:
     row = store.get_run(state["run_id"])
     for field, value in owner.items():
         assert on_disk[field] == value
-        assert row[field] == value
+        if field != "owner_host":  # run file only
+            assert row[field] == value
+    assert owner["owner_host"] == socket.gethostname()
     assert pid_mod.owner_status(owner["owner_pid"], owner["owner_started_at"]) == "alive"
 
 
@@ -324,3 +330,194 @@ def test_confirmation_refused_while_owner_alive_or_lease_held(
         assert r.json()["detail"]["code"] == "run_active"
     assert store.get_run(alive)["status"] == "RUNNING"
     assert store.get_run(busy)["status"] == "RUNNING"
+
+
+# ----------------------------------------------------------------- an API process killed during a run
+_API_CHILD = r"""
+import pathlib, sys, time
+sys.path.insert(0, sys.argv[1])
+from api.services import runner
+from app.provenance import project_write_lease
+root = pathlib.Path(sys.argv[2])
+state = runner.create_run(root, "demo", question="q")  # owner = this child process
+state["status"] = "RUNNING"
+runner._save_run(root, state)
+runner._db_transition(state["run_id"], "RUNNING")
+with project_write_lease(root / "projects" / "demo"):  # the pipeline body holds the lease
+    pathlib.Path(sys.argv[3]).write_text(state["run_id"])
+    time.sleep(60)
+"""
+
+
+def test_api_process_killed_during_a_run_blocks_until_reconciled(
+    root: Path, tmp_path: Path
+) -> None:
+    ready = tmp_path / "api_child_ready"
+    proc = subprocess.Popen([sys.executable, "-c", _API_CHILD, str(REPO), str(root), str(ready)])
+    try:
+        for _ in range(200):
+            if ready.exists() and ready.read_text():
+                break
+            time.sleep(0.05)
+        run_id = ready.read_text()
+        # while the owner is alive, nothing changes
+        assert _verdict(reconcile.reconcile_interrupted_runs(root), run_id).reason in (
+            reconcile.REASON_OWNER_ALIVE,
+        )
+    finally:
+        _kill(proc)  # forced termination in the middle of the run; the kernel releases the lease
+
+    # the problem: the project stays blocked
+    with pytest.raises(RuntimeError, match="already has an active run"):
+        runner.create_run(root, PROJECT, question="q")
+    assert store.get_active_run(PROJECT)["run_id"] == run_id
+
+    v = _verdict(reconcile.reconcile_interrupted_runs(root), run_id)
+    assert (v.action, v.reason) == ("interrupted", reconcile.REASON_DEAD_OWNER)
+    assert store.get_active_run(PROJECT) is None
+    assert runner.create_run(root, PROJECT, question="q")["status"] == "QUEUED"
+
+
+# --------------------------------------------------------------------------- unverifiable liveness
+@pytest.mark.parametrize(
+    "probe",
+    [pid_mod.ProcessProbe("unknown"), pid_mod.ProcessProbe("running", None)],
+    ids=["access-refused", "start-time-unreadable"],
+)
+def test_unverifiable_owner_is_only_stale_suspected(
+    root: Path, dead_owner: dict, monkeypatch, probe
+) -> None:
+    run_id = _seed(root, dead_owner)
+    before = _run_file_bytes(root, run_id)
+    monkeypatch.setattr(pid_mod, "probe_process", lambda pid: probe)
+    v = _verdict(reconcile.reconcile_interrupted_runs(root), run_id)
+    assert (v.action, v.reason) == ("stale_suspected", reconcile.REASON_LIVENESS_UNKNOWN)
+    assert _run_file_bytes(root, run_id) == before
+    assert store.get_run(run_id)["status"] == "RUNNING"
+
+
+def test_owner_without_recorded_start_time_is_stale_suspected(root: Path, live_process) -> None:
+    owner = dict(_owner_of_process(live_process), owner_started_at=None)
+    run_id = _seed(root, owner)
+    v = _verdict(reconcile.reconcile_interrupted_runs(root), run_id)
+    assert (v.action, v.reason) == ("stale_suspected", reconcile.REASON_NO_OWNER)
+
+
+# ------------------------------------------------------------------------- JSON / SQLite consistency
+def _set_db_status(run_id: str, status: str) -> None:
+    with store.get_connection() as conn, conn:
+        conn.execute("UPDATE runs SET status = ? WHERE run_id = ?", (status, run_id))
+
+
+def test_file_running_sqlite_completed_is_stale_and_untouched(root: Path, dead_owner: dict) -> None:
+    run_id = _seed(root, dead_owner)
+    _set_db_status(run_id, "COMPLETED")
+    before = _run_file_bytes(root, run_id)
+    v = _verdict(reconcile.reconcile_interrupted_runs(root), run_id)
+    assert v.action == "stale_suspected"
+    assert v.reason.startswith(reconcile.REASON_STORES_INCONSISTENT)
+    assert _run_file_bytes(root, run_id) == before
+    assert store.get_run(run_id)["status"] == "COMPLETED"
+
+
+def test_file_completed_sqlite_running_is_stale_and_untouched(root: Path, dead_owner: dict) -> None:
+    run_id = _seed(root, dead_owner)
+    state = _json(root, run_id)
+    state["status"] = "COMPLETED"
+    runner._save_run(root, state)
+    before = _run_file_bytes(root, run_id)
+    v = _verdict(reconcile.reconcile_interrupted_runs(root), run_id)
+    assert v.action == "stale_suspected"
+    assert _run_file_bytes(root, run_id) == before
+    assert store.get_run(run_id)["status"] == "RUNNING"
+
+
+def test_sqlite_row_missing_or_run_file_missing_is_stale(root: Path, dead_owner: dict) -> None:
+    only_file = _seed(root, dead_owner)
+    with store.get_connection() as conn, conn:
+        conn.execute("DELETE FROM runs WHERE run_id = ?", (only_file,))
+    only_db = _seed(root, dead_owner)
+    (root / "runs" / f"{only_db}.json").unlink()
+    verdicts = reconcile.reconcile_interrupted_runs(root)
+    assert _verdict(verdicts, only_file).action == "stale_suspected"
+    assert _verdict(verdicts, only_db).action == "stale_suspected"
+    assert _json(root, only_file)["status"] == "RUNNING"
+    assert store.get_run(only_db)["status"] == "RUNNING"
+
+
+def test_owner_metadata_differing_between_stores_is_stale(
+    root: Path, dead_owner: dict, live_process
+) -> None:
+    run_id = _seed(root, dead_owner)
+    state = _json(root, run_id)
+    state.update(_owner_of_process(live_process))
+    runner._save_run(root, state)
+    v = _verdict(reconcile.reconcile_interrupted_runs(root), run_id)
+    assert v.action == "stale_suspected"
+    assert "owner metadata differs" in v.reason
+
+
+def test_sqlite_unavailable_changes_nothing(root: Path, dead_owner: dict, monkeypatch) -> None:
+    run_id = _seed(root, dead_owner)
+    before = _run_file_bytes(root, run_id)
+
+    def broken() -> list:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "list_active_runs", broken)
+    v = _verdict(reconcile.reconcile_interrupted_runs(root), run_id)
+    assert (v.action, v.reason) == ("stale_suspected", reconcile.REASON_DB_UNAVAILABLE)
+    assert _run_file_bytes(root, run_id) == before
+
+
+def test_half_written_reconciliation_is_completed_only_after_new_proof(
+    root: Path, dead_owner: dict, live_process, monkeypatch
+) -> None:
+    """A crash between the run-file write and the SQLite write of an earlier reconciliation."""
+    from db import store as db_store
+
+    dead_run = _seed(root, dead_owner)
+    alive_run = _seed(root, _owner_of_process(live_process))
+    for run_id in (dead_run, alive_run):
+        state = _json(root, run_id)
+        state.update(
+            status="FAILED",
+            error="Interrupted",
+            error_code="interrupted",
+            reconciliation={"at": "2026-12-09T00:00:00+00:00", "reason": "x", "by_instance": "y"},
+        )
+        runner._save_run(root, state)
+    verdicts = reconcile.reconcile_interrupted_runs(root)
+    v = _verdict(verdicts, dead_run)
+    assert (v.action, v.reason) == ("interrupted", reconcile.REASON_PARTIAL_COMPLETED)
+    assert db_store.get_run(dead_run)["status"] == "FAILED"
+    assert _verdict(verdicts, alive_run).reason == reconcile.REASON_OWNER_ALIVE
+    assert db_store.get_run(alive_run)["status"] == "RUNNING"
+
+
+# ------------------------------------------------------------------------------------- /health
+def test_health_reports_only_the_count_of_stale_runs(root: Path, client) -> None:
+    run_id = _seed(root, None)
+    with client() as c:
+        body = c.get("/health").json()
+    assert body["stale_suspected_runs"] == 1
+    assert run_id not in json.dumps(body)
+
+
+# ------------------------------------------------------------------- owner on another machine
+@pytest.mark.parametrize("host", ["another-pc", None], ids=["other-host", "host-missing"])
+def test_owner_on_another_or_unknown_host_is_only_stale_suspected(
+    root: Path, dead_owner: dict, host
+) -> None:
+    """A synced project folder (e.g. OneDrive) seen from two PCs: a PID absent here proves nothing there."""
+    owner = dict(dead_owner)
+    if host is None:
+        owner.pop("owner_host")
+    else:
+        owner["owner_host"] = host
+    run_id = _seed(root, owner)
+    before = _run_file_bytes(root, run_id)
+    v = _verdict(reconcile.reconcile_interrupted_runs(root), run_id)
+    assert (v.action, v.reason) == ("stale_suspected", reconcile.REASON_OTHER_HOST)
+    assert _run_file_bytes(root, run_id) == before
+    assert store.get_run(run_id)["status"] == "RUNNING"
