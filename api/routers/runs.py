@@ -10,6 +10,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, s
 
 from api.dependencies import get_project_root, require_api_key
 from api.schemas import (
+    ConfirmInterruptedRequest,
     RunAcceptedResponse,
     RunHistoryResponse,
     RunRequest,
@@ -17,6 +18,7 @@ from api.schemas import (
     RunStatusResponse,
 )
 from api.services.artifacts import _validate_identifier
+from api.services.reconcile import ReconcileError, confirm_interrupted, stale_suspected_reason
 from api.services.runner import create_run, execute_run, get_run
 
 router = APIRouter(
@@ -44,8 +46,10 @@ async def trigger_run(
     Limitations
     -----------
     * Uses FastAPI BackgroundTasks: the run is tied to the API process.
-      A process crash will leave the run in RUNNING state indefinitely;
-      restart the API and resubmit.
+      If that process exits, the next API start marks the run
+      FAILED/interrupted once its owner is proven dead and the project
+      lease is free; otherwise the run is reported ``stale_suspected``
+      and can be closed with ``POST .../runs/{run_id}/confirm-interrupted``.
     * Only one active (QUEUED or RUNNING) run is allowed per project at a time.
     """
     try:
@@ -106,13 +110,51 @@ async def get_run_status(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Run '{run_id}' not found for project '{project}'.",
         )
+    return _status_response(run_state)
+
+
+def _status_response(run_state: dict) -> RunStatusResponse:
+    status_value = RunStatus(run_state["status"])
     return RunStatusResponse(
         run_id=run_state["run_id"],
         project=run_state["project"],
-        status=RunStatus(run_state["status"]),
+        status=status_value,
         error=run_state.get("error"),
         result_keys=run_state.get("result_keys", []),
+        error_code=run_state.get("error_code"),
+        stale_suspected=status_value in (RunStatus.QUEUED, RunStatus.RUNNING)
+        and stale_suspected_reason(run_state["run_id"]) is not None,
     )
+
+
+@router.post(
+    "/{project}/runs/{run_id}/confirm-interrupted",
+    response_model=RunStatusResponse,
+)
+async def confirm_run_interrupted(
+    project: str,
+    run_id: str,
+    payload: ConfirmInterruptedRequest,
+    project_root: Annotated[Path, Depends(get_project_root)],
+) -> RunStatusResponse:
+    """Close an active run as FAILED/interrupted after explicit user confirmation.
+
+    For runs that startup reconciliation could not prove dead (``stale_suspected``). Refused with 409 when
+    the run belongs to this API instance, its owning process is proven alive, or the project lease is held.
+    """
+    if not payload.confirm:
+        raise HTTPException(status_code=422, detail="Set 'confirm' to true to close the run.")
+    try:
+        _validate_identifier(project, "project name")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        state = confirm_interrupted(project_root, project, run_id)
+    except ReconcileError as exc:
+        raise HTTPException(
+            status_code=exc.status_code, detail={"code": exc.code, "message": exc.message}
+        ) from exc
+    return _status_response(state)
 
 
 @router.get(

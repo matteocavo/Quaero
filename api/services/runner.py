@@ -17,6 +17,7 @@ Design notes
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 import json
 import logging
@@ -30,6 +31,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from api.schemas import RunStatus
+from app.process_identity import process_started_at
 from kpi_engine.question_interpreter import QuestionInterpretationError
 
 LOGGER = logging.getLogger(__name__)
@@ -74,6 +76,27 @@ def _is_ssrf_risk(url: str) -> bool:
         return False
     except Exception:
         return False
+
+
+# ---------------------------------------------------------------------------
+# Run ownership (issue #33)
+# ---------------------------------------------------------------------------
+
+
+@functools.cache
+def current_owner() -> dict[str, Any]:
+    """Identity of this API instance, written into every run it creates.
+
+    Fixed on first use (the API lifespan calls it at startup): a fresh UUID for the instance, the process id and
+    the process start time. The system reuses PIDs; PID + start time identifies one process.
+    """
+    pid = os.getpid()
+    started = process_started_at(pid)
+    return {
+        "owner_instance_id": str(uuid.uuid4()),
+        "owner_pid": pid,
+        "owner_started_at": started.isoformat() if started else None,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -218,6 +241,7 @@ def _db_create_run(
     project: str,
     question: str | None,
     source_url: str | None,
+    owner: dict[str, Any],
 ) -> None:
     try:
         from db import store
@@ -227,6 +251,9 @@ def _db_create_run(
             project_name=project,
             question=question,
             source_url=source_url,
+            owner_instance_id=owner["owner_instance_id"],
+            owner_pid=owner["owner_pid"],
+            owner_started_at=owner["owner_started_at"],
         )
     except Exception as exc:
         LOGGER.warning("DB: could not create run %r: %s", run_id, exc)
@@ -302,18 +329,20 @@ def create_run(
             "Wait for it to complete before submitting another."
         )
     run_id = str(uuid.uuid4())
+    owner = current_owner()
     state: dict[str, Any] = {
         "run_id": run_id,
         "project": project,
         "status": RunStatus.QUEUED,
         "error": None,
         "result_keys": [],
+        **owner,
     }
     _save_run(project_root, state)
 
     # Persist to SQLite (best-effort, non-blocking)
     _db_ensure_project(project_root, project)
-    _db_create_run(run_id, project, question, source_url)
+    _db_create_run(run_id, project, question, source_url, owner)
 
     return state
 

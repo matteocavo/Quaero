@@ -60,7 +60,7 @@ _LOGGER = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
-    """Initialise the SQLite persistence layer on startup (idempotent)."""
+    """Initialise the SQLite persistence layer, then reconcile interrupted runs, before serving requests."""
     try:
         from db import store
 
@@ -68,6 +68,15 @@ async def _lifespan(app: FastAPI):
         _LOGGER.info("DB: persistence layer initialised.")
     except Exception as exc:
         _LOGGER.warning("DB: could not initialise persistence layer: %s", exc)
+    try:
+        from api.dependencies import get_project_root
+        from api.services.reconcile import reconcile_interrupted_runs
+        from api.services.runner import current_owner
+
+        current_owner()  # fix this instance's identity before any run is created
+        reconcile_interrupted_runs(get_project_root())
+    except Exception as exc:  # never blocks startup; no run is changed on an error
+        _LOGGER.warning("Run reconciliation skipped: %s", exc)
     yield
 
 

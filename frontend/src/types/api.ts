@@ -68,6 +68,10 @@ export interface RunStatusResponse {
   status: RunStatus;
   error?: string | null;
   result_keys: string[];
+  /** e.g. 'interrupted': the API process that owned the run exited before it finished. */
+  error_code?: string | null;
+  /** Active run whose liveness startup reconciliation could not prove; closing it needs user confirmation. */
+  stale_suspected?: boolean;
 }
 
 export interface RunHistoryItem {

@@ -440,15 +440,31 @@ def create_run(
     question: str | None = None,
     source_url: str | None = None,
     db_path: Path | None = None,
+    owner_instance_id: str | None = None,
+    owner_pid: int | None = None,
+    owner_started_at: str | None = None,
 ) -> None:
-    """Insert a new run in QUEUED state. Raises if run_id already exists."""
+    """Insert a new run in QUEUED state. Raises if run_id already exists.
+
+    The ``owner_*`` values (schema v4, issue #33) identify the API process that will execute the run.
+    """
     with get_connection(db_path) as conn, conn:
         conn.execute(
             """
-                INSERT INTO runs(run_id, project_name, status, question, source_url, created_at)
-                VALUES (?, ?, 'QUEUED', ?, ?, ?)
+                INSERT INTO runs(run_id, project_name, status, question, source_url, created_at,
+                                 owner_instance_id, owner_pid, owner_started_at)
+                VALUES (?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?)
                 """,
-            (run_id, project_name, question, source_url, _now()),
+            (
+                run_id,
+                project_name,
+                question,
+                source_url,
+                _now(),
+                owner_instance_id,
+                owner_pid,
+                owner_started_at,
+            ),
         )
 
 
@@ -528,6 +544,15 @@ def get_active_run(project_name: str, db_path: Path | None = None) -> dict[str, 
             (project_name,),
         ).fetchone()
         return dict(row) if row else None
+
+
+def list_active_runs(db_path: Path | None = None) -> list[dict[str, Any]]:
+    """Every QUEUED or RUNNING run, all projects, oldest first."""
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT * FROM runs WHERE status IN ('QUEUED', 'RUNNING') ORDER BY created_at"
+        ).fetchall()
+        return [dict(r) for r in rows]
 
 
 def list_runs(

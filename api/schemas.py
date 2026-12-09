@@ -135,6 +135,23 @@ class RunStatusResponse(BaseModel):
         default_factory=list,
         description="Top-level keys returned by the pipeline on success.",
     )
+    error_code: str | None = Field(
+        default=None,
+        description="Machine-readable failure code, e.g. 'interrupted' (the owning API process exited).",
+    )
+    stale_suspected: bool = Field(
+        default=False,
+        description=(
+            "True when startup reconciliation could not prove whether this active run is still alive. "
+            "The run is not changed automatically; the user can confirm it as interrupted."
+        ),
+    )
+
+
+class ConfirmInterruptedRequest(BaseModel):
+    confirm: bool = Field(
+        description="Must be true: the user confirms that the run is no longer executing.",
+    )
 
 
 # ---------------------------------------------------------------------------
