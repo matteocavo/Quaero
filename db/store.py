@@ -43,7 +43,7 @@ from db.migration_backup import (
 # ---------------------------------------------------------------------------
 # Schema version — bump when DDL changes (additive changes only)
 # ---------------------------------------------------------------------------
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 4
 
 # ---------------------------------------------------------------------------
 # DDL
@@ -253,6 +253,32 @@ def _apply_migration_v3(conn: sqlite3.Connection) -> None:
     conn.execute(_IDENTITY_TRIGGER_V3)
 
 
+# ---------------------------------------------------------------------------
+# Migration v3 -> v4 (issue #31): nullable columns only, added with ALTER TABLE ADD COLUMN.
+# Existing rows are never updated or backfilled: every pre-v4 row reads NULL in the new columns.
+# Append-only and identity triggers are left unchanged. The columns are written by later issues:
+# run ownership by #33, decision semantics by #34; v4 itself only adds them.
+# ---------------------------------------------------------------------------
+_V4_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    # UUID of the API instance that created the run; NULL = run created before v4.
+    ("runs", "owner_instance_id", "TEXT"),
+    # Operating-system process id of that instance.
+    ("runs", "owner_pid", "INTEGER"),
+    # Start time of that process, ISO-8601 UTC (tells a live owner from a reused PID).
+    ("runs", "owner_started_at", "TEXT"),
+    # Version of the decision semantics an event was written under; NULL = v0.9.0 semantics.
+    ("review_events", "semantics_version", "INTEGER"),
+)
+
+
+def _apply_migration_v4(conn: sqlite3.Connection) -> None:
+    """Add the v4 nullable columns (owner metadata on runs, semantics_version on review_events)."""
+    for table, column, declared_type in _V4_COLUMNS:
+        existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declared_type}")
+
+
 def compute_snapshot_sha256(
     project: str,
     run_id: str,
@@ -290,7 +316,7 @@ def _has_user_tables(conn: sqlite3.Connection) -> bool:
 
 
 def init_db(db_path: Path | None = None) -> BackupRecord | None:
-    """Create or upgrade the schema (v1 -> v2 -> v3) and stamp the version.
+    """Create or upgrade the schema (v1 -> v2 -> v3 -> v4) and stamp the version.
 
     Idempotent and additive. A database newer than this code is refused, never downgraded.
 
@@ -336,6 +362,8 @@ def init_db(db_path: Path | None = None) -> BackupRecord | None:
                 _apply_migration_v2(conn)
             if current < 3:
                 _apply_migration_v3(conn)
+            if current < 4:
+                _apply_migration_v4(conn)
             if current < _SCHEMA_VERSION:  # one stamp per upgrade, for the version reached
                 conn.execute(
                     "INSERT INTO schema_version(version, applied_at) VALUES (?, ?)",

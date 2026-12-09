@@ -1,9 +1,8 @@
 """Verified online backup before schema migrations (issue #30).
 
-All tests run on temporary SQLite fixtures (v1, v2, v3); no real database is opened.
-
-The v3 -> v4 cases monkeypatch ``_SCHEMA_VERSION`` to 4 with no v4 DDL at all. They exercise the backup
-harness on a v3 source only and are NOT a validation of the real v4 migration (issue #31).
+All tests run on temporary SQLite fixtures (v1, v2, v3); no real database is opened. Every fixture is
+upgraded by the real code to the current schema (v4, issue #31). The v4 migration itself is validated
+row by row in ``tests/test_review_migration.py``.
 """
 
 from __future__ import annotations
@@ -61,9 +60,17 @@ def _make_v2(path: Path) -> None:
 
 
 def _make_v3(path: Path) -> None:
-    """A current v3 database written by init_db (WAL mode), with legacy and Human Review rows."""
-    assert store.init_db(path) is None  # fresh: no backup
+    """A v3 database as v0.9.0 writes it (v1-v3 DDL only, WAL mode), with legacy and Human Review rows."""
     c = sqlite3.connect(path)
+    for stmt in store._DDL.split(";"):
+        s = stmt.strip()
+        if s and not s.upper().startswith("PRAGMA"):
+            c.execute(s)
+    store._apply_migration_v2(c)
+    store._apply_migration_v3(c)
+    c.execute("INSERT INTO schema_version VALUES (3, '2026-03-01T00:00:00')")
+    c.commit()
+    c.execute("PRAGMA journal_mode=WAL")
     c.execute("INSERT INTO projects VALUES ('p', '/x', '2026-01-01')")
     c.execute(
         "INSERT INTO runs(run_id, project_name, status, created_at) VALUES ('r1','p','COMPLETED','2026-01-01')"
@@ -98,19 +105,11 @@ def _insert_review_evidence(c: sqlite3.Connection, *, with_snapshot: bool) -> No
 FIXTURES = {1: _make_v1, 2: _make_v2, 3: _make_v3}
 
 
-@pytest.fixture
-def fake_v4(monkeypatch):
-    """Harness only: target version 4 with no v4 DDL. Not a validation of issue #31."""
-    monkeypatch.setattr(store, "_SCHEMA_VERSION", 4)
-
-
 def _source(tmp_path: Path, version: int, request) -> Path:
-    """Build a fixture of ``version`` that needs an upgrade (v3 needs the fictitious v4 target)."""
+    """Build a fixture of ``version``; every one of them needs the upgrade to the current v4."""
     db = tmp_path / "data" / "quaero.db"
     db.parent.mkdir()
-    FIXTURES[version](db)  # built with the real v3 code
-    if version == 3:
-        request.getfixturevalue("fake_v4")
+    FIXTURES[version](db)
     return db
 
 
@@ -136,6 +135,11 @@ def _all_rows(path: Path, tables: list[str] | None = None) -> dict[str, list[tup
         c.close()
 
 
+def _columns(path: Path, table: str) -> list[str]:
+    with closing(sqlite3.connect(path)) as c:
+        return [r[1] for r in c.execute(f'PRAGMA table_info("{table}")')]
+
+
 def _backup_files(db: Path) -> list[str]:
     d = db.parent / mb.BACKUP_DIR_NAME
     return sorted(p.name for p in d.iterdir()) if d.is_dir() else []
@@ -149,13 +153,13 @@ def test_fresh_database_creates_no_backup(tmp_path):
     assert _version(db) == store._SCHEMA_VERSION
 
 
-def test_current_v3_database_creates_no_backup(tmp_path):
+def test_current_database_creates_no_backup(tmp_path):
     db = tmp_path / "quaero.db"
-    _make_v3(db)
+    assert store.init_db(db) is None  # fresh: created at the current version
     assert store.init_db(db) is None
     assert store.init_db(db) is None
     assert _backup_files(db) == []
-    assert _version(db) == 3
+    assert _version(db) == store._SCHEMA_VERSION == 4
 
 
 # --------------------------------------------------------------------------------------- successful upgrade
@@ -187,12 +191,12 @@ def test_upgrade_creates_exactly_one_verified_backup_then_migrates(tmp_path, req
     for table, rows in rows_before.items():
         if table == "schema_version":
             assert after[table][: len(rows)] == rows
-        elif table == "review_items" and version < 3:
-            # v3 added snapshot_sha256 as the last column: NULL for legacy rows, never backfilled
-            assert [r[:-1] for r in after[table]] == rows
-            assert all(r[-1] is None for r in after[table])
-        else:
-            assert after[table] == rows
+            continue
+        # migrations only append nullable columns (v3: review_items.snapshot_sha256; v4: runs owner
+        # columns and review_events.semantics_version): NULL for existing rows, never backfilled
+        width = len(_columns(record.path, table))
+        assert [r[:width] for r in after[table]] == rows, table
+        assert all(v is None for r in after[table] for v in r[width:]), table
     # a second start is a no-op: still exactly one backup
     assert store.init_db(db) is None
     assert len(_backup_files(db)) == 2
@@ -326,7 +330,8 @@ def test_published_backups_are_never_deleted(tmp_path, monkeypatch):
     _make_v2(db)
     first = store.init_db(db)
     assert first is not None
-    monkeypatch.setattr(store, "_SCHEMA_VERSION", 4)  # harness only, not issue #31
+    # harness only: a fictitious v5 target with no v5 DDL, to force a second upgrade attempt
+    monkeypatch.setattr(store, "_SCHEMA_VERSION", 5)
     _integrity_fails(db, monkeypatch)
     with pytest.raises(store.MigrationBackupError):
         store.init_db(db)
@@ -405,7 +410,7 @@ def test_stale_partial_files_are_never_taken_for_valid_backups(tmp_path):
     assert record is not None and record.path.suffix == ".db"
     assert mb.list_verified_backups(backup_dir) == [record.path]
     assert {p: p.read_bytes() for p in stale} == stale  # untouched
-    assert _version(db) == 3
+    assert _version(db) == 4
 
 
 def test_partial_with_the_same_name_is_never_overwritten(tmp_path):
@@ -500,7 +505,7 @@ def test_parallel_init_db_in_threads_migrates_and_backs_up_once(tmp_path, monkey
     assert sum(r is not None for r in results) == 1
     assert len(_backup_files(db)) == 2
     with closing(sqlite3.connect(db)) as c:
-        assert c.execute("SELECT COUNT(*) FROM schema_version WHERE version = 3").fetchone()[0] == 1
+        assert c.execute("SELECT COUNT(*) FROM schema_version WHERE version = 4").fetchone()[0] == 1
 
 
 _INIT_IN_PROCESS = """
@@ -532,7 +537,7 @@ def test_parallel_init_db_in_processes_migrates_and_backs_up_once(tmp_path):
     assert all(p.returncode == 0 for p in procs), outputs
     assert sorted(o[0].strip() for o in outputs) == ["backup", "none", "none"]
     assert len(_backup_files(db)) == 2
-    assert _version(db) == 3
+    assert _version(db) == 4
 
 
 def test_snapshot_guard_detects_a_commit_when_the_lock_contract_is_broken(tmp_path, monkeypatch):
